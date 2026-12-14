@@ -23,7 +23,6 @@ This repository currently contains the product and architecture research that wi
 - [Product brief draft](docs/product-brief-draft.md)
 - [VDO.Ninja camera pipeline research](docs/research/vdo-ninja-camera-pipeline.md)
 - [Detailed VDO.Ninja technical specification](docs/research/vdo-ninja-detailed-technical-spec.md)
-- [Existing ChurchCam foundation audit](docs/research/old-app-foundation-audit.md)
 
 ## Status
 

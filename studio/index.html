@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>RelayCam Studio</title>
+<style>body{font:16px system-ui;background:#111827;color:#f3f4f6;margin:2rem}main{max-width:960px;margin:auto}video{width:100%;background:#030712;aspect-ratio:16/9}.state{color:#fbbf24}.card{padding:1rem;background:#1f2937;border-radius:12px;margin:1rem 0}button,input{font:inherit;padding:.6rem}</style></head>
+<body><main><h1>RelayCam Studio</h1><p>Phone feeds · local network</p><div class="card"><label>Phone ID <input id="phoneId" value="phone-1"></label> <button id="connect">Connect receiver</button><p id="status" class="state">Offline</p><video id="feed" autoplay playsinline muted></video></div><p>OBS Browser Source URL: <code id="obsUrl"></code></p></main><script type="module">
+const $=s=>document.querySelector(s), idInput=$('#phoneId'), video=$('#feed'), status=$('#status');
+$('#obsUrl').textContent=`${location.origin}/obs?id=${encodeURIComponent(idInput.value)}`;
+idInput.oninput=()=>$('#obsUrl').textContent=`${location.origin}/obs?id=${encodeURIComponent(idInput.value)}`;
+$('#connect').onclick=()=>connect(idInput.value.trim());
+function connect(id){if(!id)return;const ws=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/?role=studio&id=${encodeURIComponent(id)}`);let pc;
+ws.onopen=()=>{status.textContent='Waiting for phone…';status.className='state'};
+ws.onmessage=async e=>{const m=JSON.parse(e.data);if(m.type==='phone-state'){status.textContent=m.state==='connected'?'Connected':'Offline';if(m.state==='offline'){video.srcObject=null;pc?.close();pc=null}return}if(m.type==='offer'){pc=new RTCPeerConnection({iceServers:[]});pc.ontrack=e=>{video.srcObject=e.streams[0];status.textContent='Connected · receiving video'};pc.onicecandidate=e=>e.candidate&&ws.send(JSON.stringify({type:'ice',candidate:e.candidate,viewer:'studio'}));await pc.setRemoteDescription(m);const answer=await pc.createAnswer();await pc.setLocalDescription(answer);ws.send(JSON.stringify({type:'answer',sdp:answer.sdp,viewer:'studio'}))}if(m.type==='ice'&&pc)await pc.addIceCandidate(m.candidate)};
+}
+</script></body></html>

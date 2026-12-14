@@ -1,0 +1,21 @@
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+}
+
+android {
+    namespace = "com.relaycam"
+    compileSdk = 35
+    defaultConfig {
+        applicationId = "com.relaycam"
+        minSdk = 30
+        targetSdk = 35
+        versionCode = 1
+        versionName = "0.1.0"
+    }
+}
+
+dependencies {
+    implementation("io.getstream:stream-webrtc-android:1.3.9")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+}

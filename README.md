@@ -1,33 +1,30 @@
-# RelayCam
+# RelayCam MVP foundation
 
-**A low-latency remote camera platform for live production.**
+Minimal Android 11+ camera sender with a local-network WebRTC connection to RelayCam Studio and a dedicated OBS Browser Source receiver. The phone app uses Android Camera2 via WebRTC's Camera2 capturer. Each Studio/OBS receiver gets an independent direct WebRTC peer connection from the phone; the small laptop process only serves the pages and forwards WebRTC signaling.
 
-RelayCam is a new project exploring how phones and other cameras can provide responsive, high-quality video to live-production tools while keeping camera controls, tally, and diagnostics reliable.
+## Run Studio
 
-This repository currently contains the product and architecture research that will guide the first implementation. The media prototype will be built from a clean foundation rather than extending the original ChurchCam application.
+Requirements: Node.js 20+ and npm. From the repository root:
 
-## Working goals
+```sh
+npm install
+npm start
+```
 
-- Low-latency, measurable live video
-- Hardware-assisted video encoding where available
-- WebRTC-oriented media transport
-- Reliable camera and lens selection
-- Focus peaking, focus, ISO, shutter, white balance, zoom, resolution, and frame-rate controls
-- Explicit camera capability and applied-value reporting
-- Separate media, control, tally, and intercom planes
-- OBS-compatible receiving workflow
-- Production-grade diagnostics and reconnect behavior
+Open `http://<laptop-LAN-IP>:8080` in a current browser, enter the phone ID (default `phone-1`), and connect. On the phone, install/run the Android app, enter the laptop's LAN IP and port (for example `192.168.1.20:8080`) and the same phone ID, grant camera access, then tap **Start feed**. The camera preview is local to the phone; the Studio preview changes to the live feed after the WebRTC connection succeeds. **Stop feed** closes the camera and peer connections and shows the offline state.
 
-## Documents
+The phone and laptop must be on a network that allows client-to-client traffic. WebRTC uses no TURN relay; STUN may assist discovery, but this MVP is intended for a shared local network. The signaling endpoint is unencrypted and has no pairing/authentication; use only on a trusted LAN. A firewall may need to allow the Studio port and WebRTC UDP traffic.
 
-- [Product brief draft](docs/product-brief-draft.md)
-- [VDO.Ninja camera pipeline research](docs/research/vdo-ninja-camera-pipeline.md)
-- [Detailed VDO.Ninja technical specification](docs/research/vdo-ninja-detailed-technical-spec.md)
+## OBS Browser Source
 
-## Status
+In Studio, use the displayed URL, normally `http://<laptop-LAN-IP>:8080/obs?id=phone-1`. In OBS add a **Browser Source**, paste the URL, enable **Shutdown source when not visible** only if you accept reconnecting whenever it is hidden, and set the source dimensions to match the production canvas. The source shows an explicit offline/waiting overlay when the phone is not sending. The OBS page has a separate direct WebRTC connection to the phone, so keep the phone running while testing both previews.
 
-Research and architecture definition. No application implementation has been copied into this repository yet.
+## Build and test
 
-## Name
+Open the root folder in Android Studio (current stable; Android SDK 35 and JDK 17 required) and let Gradle sync, then run the `app` configuration on an Android 11+ physical device. Set `local.properties` only if Android Studio does not find your SDK. Command-line build when Gradle is installed: `gradle :app:assembleDebug`.
 
-`RelayCam` is the current project name. It is intended to sound credible as both a personal project and a portfolio/CV project while leaving room for a broader camera platform than a single church-production use case.
+The executable automated transport test is `npm test`. It starts the real signaling process and asserts receiver registration/offline state, isolated offer/answer forwarding to the Studio and OBS receiver endpoints, and stop/offline visibility. This exercises the observable signaling/receiver path; it does not create camera frames or prove end-to-end WebRTC media delivery.
+
+## Acceptance status and limits
+
+This is the first runnable foundation, not the complete #12 MVP. It does not yet implement camera controls, capability discovery, tally, reconnection policy, diagnostics/quality metrics, pairing, audio, or a multiple-phone Studio selector. Test browser video decoding and OBS operation on the production laptop, and verify camera use on physical Android hardware before relying on it. No physical device, OBS, or under-80-ms latency acceptance was performed in this environment. Emulators are interaction-only evidence, not camera support evidence.

@@ -1,0 +1,3 @@
+# Camera-control results and focus-peaking previews
+
+RelayCam reports a compact acknowledgement for successful camera-control commands, including the applied value when it can be verified; otherwise it reports that the command was accepted but the applied value is unconfirmed. Failures include a reason, and adjusted results identify the applied value. Focus peaking is shown independently on the phone preview and the RelayCam/Studio preview, but is not included in the video sent to OBS. If peaking cannot remain useful in real time on one preview, that preview shows a visible side warning rather than stale peaking; performance limits are set from supported-device measurements.

@@ -1,0 +1,5 @@
+# Phone-feed reconnection and failure notifications
+
+RelayCam retries an interrupted phone feed in the background so temporary receiver or network interruptions can recover without operator intervention. The phone feed shows a subtle reconnecting indicator during recovery. A reconnection attempt is a try to restore the feed after an interruption; the policy allows at most two attempts, spaced five seconds apart, and stops when either two attempts are exhausted or 60 seconds have elapsed, whichever comes first. A successful recovery is confirmed when OBS receives fresh video.
+
+If recovery fails, the feed remains offline and its OBS source stays identifiable. The phone operator—not the laptop director—receives a prominent, dismissible center-screen alert in the phone app. If the app is backgrounded, the operator receives a system notification and sees the in-app alert on returning. While the feed remains offline, show another alert every two minutes. Reminders stop when the feed recovers or the operator manually retries or stops the feed. Manual retry begins a fresh retry window. Shutting down a phone feed releases its resources without affecting other feeds.

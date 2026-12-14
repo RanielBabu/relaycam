@@ -23,7 +23,7 @@ In Studio, use the displayed URL, normally `http://<laptop-LAN-IP>:8080/obs?id=p
 
 Open the root folder in Android Studio (current stable; Android SDK 35 and JDK 17 required) and let Gradle sync, then run the `app` configuration on an Android 11+ physical device. Set `local.properties` only if Android Studio does not find your SDK. Command-line build when Gradle is installed: `gradle :app:assembleDebug`.
 
-The executable automated transport test is `npm test`. It starts the real signaling process and asserts receiver registration/offline state, isolated offer/answer forwarding to the Studio and OBS receiver endpoints, and stop/offline visibility. This exercises the observable signaling/receiver path; it does not create camera frames or prove end-to-end WebRTC media delivery.
+The automated tests run with `npm test` (Node.js 20+ and Google Chrome installed). They start the real signaling process; one verifies signaling and offline state, and another uses headless Chrome to send generated canvas video frames over real WebRTC peer connections to both the Studio preview and the OBS Browser Source. The media test verifies both receivers decode the expected frame dimensions and advance playback. Synthetic frames validate the browser receiver/media path, not Android camera capture or physical device performance.
 
 ## Acceptance status and limits
 

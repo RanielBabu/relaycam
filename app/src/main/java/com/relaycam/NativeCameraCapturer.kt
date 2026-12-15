@@ -1,0 +1,408 @@
+package com.relaycam
+
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.graphics.Rect
+import android.graphics.SurfaceTexture
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
+import android.os.Handler
+import android.os.HandlerThread
+import android.util.Range
+import android.util.Size
+import android.view.Surface
+import org.json.JSONArray
+import org.json.JSONObject
+import org.webrtc.CapturerObserver
+import org.webrtc.SurfaceTextureHelper
+import org.webrtc.VideoCapturer
+import org.webrtc.VideoFrame
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+
+/** Camera2 capture source with request/result control tied to the same session as the WebRTC feed. */
+class NativeCameraCapturer(private val context: Context) : VideoCapturer {
+    data class Result(val status: String, val applied: Any? = null, val confirmed: Boolean = false, val reason: String? = null)
+
+    private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+    private val lock = Any()
+    private var observer: CapturerObserver? = null
+    private var textureHelper: SurfaceTextureHelper? = null
+    private var thread: HandlerThread? = null
+    private var handler: Handler? = null
+    private var camera: CameraDevice? = null
+    private var session: CameraCaptureSession? = null
+    private var surface: Surface? = null
+    private var requestBuilder: CaptureRequest.Builder? = null
+    private var cameraId: String? = null
+    private var width = 1280
+    private var height = 720
+    private var fps = 30
+    private var zoomRatio = 1f
+    private var manualFocusDistance: Float? = null
+    private var afMode = CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+    private var focusRegion: MeteringPoint? = null
+    private var captureStarted = false
+    private val stopping = AtomicBoolean(false)
+
+    private data class MeteringPoint(val x: Float, val y: Float)
+
+    override fun initialize(surfaceTextureHelper: SurfaceTextureHelper, context: Context, capturerObserver: CapturerObserver) {
+        textureHelper = surfaceTextureHelper
+        observer = capturerObserver
+        surfaceTextureHelper.startListening { frame: VideoFrame -> capturerObserver.onFrameCaptured(frame) }
+    }
+
+    override fun startCapture(width: Int, height: Int, framerate: Int) {
+        if (camera != null || thread != null) return
+        this.width = width
+        this.height = height
+        this.fps = framerate
+        stopping.set(false)
+        val cameraThread = HandlerThread("RelayCamCamera2").apply { start() }
+        thread = cameraThread
+        handler = Handler(cameraThread.looper)
+        val initialCamera = cameraManager.cameraIdList.firstOrNull { id ->
+            cameraManager.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
+        } ?: cameraManager.cameraIdList.firstOrNull()
+        if (initialCamera == null) { observer?.onCapturerStarted(false); stopCapture(); return }
+        openCamera(initialCamera)
+    }
+
+    private fun openCamera(id: String, onReady: (() -> Unit)? = null) {
+        val currentHandler = handler ?: return
+        if (context.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            observer?.onCapturerStarted(false)
+            return
+        }
+        try {
+            cameraManager.openCamera(id, object : CameraDevice.StateCallback() {
+                override fun onOpened(device: CameraDevice) {
+                    camera = device
+                    cameraId = id
+                    createPreviewSession(device, onReady)
+                }
+                override fun onDisconnected(device: CameraDevice) {
+                    device.close()
+                    if (camera === device) camera = null
+                    observer?.onCapturerStarted(false)
+                }
+                override fun onError(device: CameraDevice, error: Int) {
+                    device.close()
+                    if (camera === device) camera = null
+                    observer?.onCapturerStarted(false)
+                    onReady?.invoke()
+                }
+            }, currentHandler)
+        } catch (error: Exception) {
+            observer?.onCapturerStarted(false)
+            onReady?.invoke()
+        }
+    }
+
+    private fun createPreviewSession(device: CameraDevice, onReady: (() -> Unit)?) {
+        val helper = textureHelper ?: return
+        try {
+            val characteristics = cameraManager.getCameraCharacteristics(device.id)
+            val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            val requested = map?.getOutputSizes(SurfaceTexture::class.java)?.minByOrNull { size ->
+                abs(size.width - width) + abs(size.height - height)
+            } ?: Size(width, height)
+            helper.setTextureSize(requested.width, requested.height)
+            helper.setFrameRotation(characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0)
+            val output = Surface(helper.surfaceTexture)
+            surface = output
+            device.createCaptureSession(listOf(output), object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(captureSession: CameraCaptureSession) {
+                    if (stopping.get()) { captureSession.close(); return }
+                    session = captureSession
+                    try {
+                        requestBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                            addTarget(output)
+                            set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                            set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange(characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)))
+                            val modes = characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: intArrayOf()
+                            afMode = when {
+                                CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO in modes -> CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                                CaptureRequest.CONTROL_AF_MODE_AUTO in modes -> CaptureRequest.CONTROL_AF_MODE_AUTO
+                                else -> CaptureRequest.CONTROL_AF_MODE_OFF
+                            }
+                            set(CaptureRequest.CONTROL_AF_MODE, afMode)
+                            applyZoom(this, characteristics, zoomRatio)
+                        }
+                        updateRepeating { result ->
+                            if (result != null && !captureStarted) {
+                                captureStarted = true
+                                observer?.onCapturerStarted(true)
+                            }
+                            onReady?.invoke()
+                        }
+                    } catch (error: Exception) {
+                        if (!captureStarted) observer?.onCapturerStarted(false)
+                        onReady?.invoke()
+                    }
+                }
+                override fun onConfigureFailed(captureSession: CameraCaptureSession) {
+                    captureSession.close()
+                    if (!captureStarted) observer?.onCapturerStarted(false)
+                    onReady?.invoke()
+                }
+            }, handler)
+        } catch (error: Exception) {
+            if (!captureStarted) observer?.onCapturerStarted(false)
+            onReady?.invoke()
+        }
+    }
+
+    private fun fpsRange(ranges: Array<Range<Int>>?): Range<Int>? = ranges?.minByOrNull { range ->
+        abs(range.lower - fps) + abs(range.upper - fps)
+    }
+
+    private fun updateRepeating(onResult: ((TotalCaptureResult?) -> Unit)? = null) {
+        val captureSession = session ?: return onResult?.invoke(null) ?: Unit
+        val request = requestBuilder?.build() ?: return onResult?.invoke(null) ?: Unit
+        try {
+            captureSession.setRepeatingRequest(request, object : CameraCaptureSession.CaptureCallback() {
+                private var reported = false
+                override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+                    if (!reported && onResult != null) { reported = true; onResult(result) }
+                }
+                override fun onCaptureFailed(session: CameraCaptureSession, request: CaptureRequest, failure: android.hardware.camera2.CaptureFailure) {
+                    if (!reported && onResult != null) { reported = true; onResult(null) }
+                }
+            }, handler)
+        } catch (_: Exception) { onResult?.invoke(null) }
+    }
+
+    fun cameraCapabilities(): JSONObject {
+        val cameras = JSONArray()
+        cameraManager.cameraIdList.forEach { id ->
+            val c = cameraManager.getCameraCharacteristics(id)
+            val minFocus = c.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+            val focalLengths = JSONArray((c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS) ?: floatArrayOf()).map { it.toDouble() })
+            val zoomRange = c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+            val maxZoom = zoomRange?.upper ?: (c.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f)
+            val afModes = c.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: intArrayOf()
+            cameras.put(JSONObject()
+                .put("id", id)
+                .put("facing", if (c.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT) "front" else "back")
+                .put("focalLengthsMm", focalLengths)
+                .put("physicalLenses", JSONArray().apply { c.physicalCameraIds.forEach { put(it) } })
+                .put("physicalLensSelectionAvailable", false)
+                .put("zoom", JSONObject().put("available", maxZoom > 1f).put("min", zoomRange?.lower ?: 1f).put("max", maxZoom).put("type", if (c.physicalCameraIds.size > 1) "unknown" else "sensor"))
+                .put("autofocus", afModes.any { it != CaptureRequest.CONTROL_AF_MODE_OFF })
+                .put("focusLock", CaptureRequest.CONTROL_AF_MODE_AUTO in afModes)
+                .put("manualFocus", minFocus > 0f)
+                .put("minFocusDistanceDiopters", minFocus)
+                .put("tapToFocus", (c.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0) > 0))
+        }
+        return JSONObject().put("cameras", cameras).put("selectedCamera", cameraId)
+    }
+
+    fun selectCamera(id: String, callback: (Result) -> Unit) {
+        val currentHandler = handler ?: return callback(Result("failed", reason = "Camera is not running"))
+        currentHandler.post {
+            if (id !in cameraManager.cameraIdList) return@post callback(Result("failed", reason = "Camera is unavailable"))
+            if (id == cameraId) return@post callback(Result("applied", id, true))
+            val nextSession = session
+            val nextCamera = camera
+            nextSession?.close(); nextCamera?.close(); surface?.release()
+            session = null; camera = null; surface = null; requestBuilder = null
+            openCamera(id) {
+                callback(if (cameraId == id && session != null) Result("applied", id, true) else Result("failed", reason = "Camera could not be opened"))
+            }
+        }
+    }
+
+    fun setZoom(value: Float, callback: (Result) -> Unit) = withCamera(callback) { characteristics ->
+        if (!value.isFinite()) return@withCamera Result("failed", reason = "Zoom must be a finite number")
+        val range = characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+        val maxZoom = range?.upper ?: (characteristics.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f)
+        val minZoom = range?.lower ?: 1f
+        if (maxZoom <= 1f) return@withCamera Result("failed", reason = "Zoom is unsupported")
+        val actual = value.coerceIn(minZoom, maxZoom)
+        applyZoom(requestBuilder!!, characteristics, actual)
+        zoomRatio = actual
+        updateRepeating { result ->
+            val reported = result?.get(CaptureResult.CONTROL_ZOOM_RATIO)
+                ?: result?.get(CaptureResult.SCALER_CROP_REGION)?.let { crop ->
+                    val active = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+                    if (active == null || crop.width() == 0) null else active.width().toFloat() / crop.width()
+                }
+            callback(Result("applied", reported ?: actual, reported != null))
+        }
+        null
+    }
+
+    fun setAutofocus(callback: (Result) -> Unit) = withCamera(callback) { characteristics ->
+        val modes = characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: intArrayOf()
+        val mode = when {
+            CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO in modes -> CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+            CaptureRequest.CONTROL_AF_MODE_AUTO in modes -> CaptureRequest.CONTROL_AF_MODE_AUTO
+            else -> return@withCamera Result("failed", reason = "Autofocus is unsupported")
+        }
+        afMode = mode; manualFocusDistance = null
+        requestBuilder!!.set(CaptureRequest.CONTROL_AF_MODE, mode)
+        requestBuilder!!.set(CaptureRequest.LENS_FOCUS_DISTANCE, null)
+        requestBuilder!!.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
+        updateRepeating { result ->
+            val appliedMode = result?.get(CaptureResult.CONTROL_AF_MODE)
+            callback(Result("applied", "autofocus", appliedMode == mode))
+        }
+        null
+    }
+
+    fun lockFocus(callback: (Result) -> Unit) = withCamera(callback) { characteristics ->
+        val modes = characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: intArrayOf()
+        if (CaptureRequest.CONTROL_AF_MODE_AUTO !in modes) return@withCamera Result("failed", reason = "Focus lock is unsupported")
+        afMode = CaptureRequest.CONTROL_AF_MODE_AUTO
+        requestBuilder!!.set(CaptureRequest.CONTROL_AF_MODE, afMode)
+        requestBuilder!!.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+        captureOnce(callback) { result ->
+            val state = result?.get(CaptureResult.CONTROL_AF_STATE)
+            callback(if (result == null) Result("failed", reason = "No camera result received") else Result("applied", afStateName(state), state == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED || state == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED))
+        }
+        null
+    }
+
+    fun setManualFocus(distance: Float, callback: (Result) -> Unit) = withCamera(callback) { characteristics ->
+        if (!distance.isFinite()) return@withCamera Result("failed", reason = "Focus distance must be a finite number")
+        val maxDistance = characteristics.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+        if (maxDistance <= 0f || CaptureRequest.CONTROL_AF_MODE_OFF !in (characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: intArrayOf()))
+            return@withCamera Result("failed", reason = "Manual focus is unsupported")
+        val actual = distance.coerceIn(0f, maxDistance)
+        afMode = CaptureRequest.CONTROL_AF_MODE_OFF
+        manualFocusDistance = actual
+        requestBuilder!!.set(CaptureRequest.CONTROL_AF_MODE, afMode)
+        requestBuilder!!.set(CaptureRequest.LENS_FOCUS_DISTANCE, actual)
+        updateRepeating { result ->
+            val applied = result?.get(CaptureResult.LENS_FOCUS_DISTANCE)
+            callback(Result("applied", applied ?: actual, applied != null))
+        }
+        null
+    }
+
+    fun tapToFocus(x: Float, y: Float, callback: (Result) -> Unit) = withCamera(callback) { characteristics ->
+        if (!x.isFinite() || !y.isFinite()) return@withCamera Result("failed", reason = "Focus point must contain finite coordinates")
+        val regions = characteristics.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
+        val modes = characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: intArrayOf()
+        val active = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+        if (regions <= 0 || active == null || CaptureRequest.CONTROL_AF_MODE_AUTO !in modes)
+            return@withCamera Result("failed", reason = "Tap-to-focus is unsupported")
+        val (px, py) = when ((characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0) % 360) {
+            90 -> y.coerceIn(0f, 1f) to (1f - x.coerceIn(0f, 1f))
+            180 -> (1f - x.coerceIn(0f, 1f)) to (1f - y.coerceIn(0f, 1f))
+            270 -> (1f - y.coerceIn(0f, 1f)) to x.coerceIn(0f, 1f)
+            else -> x.coerceIn(0f, 1f) to y.coerceIn(0f, 1f)
+        }
+        val zoomCropWidth = (active.width() / zoomRatio).toInt()
+        val zoomCropHeight = (active.height() / zoomRatio).toInt()
+        val cropLeft = active.left + (active.width() - zoomCropWidth) / 2
+        val cropTop = active.top + (active.height() - zoomCropHeight) / 2
+        val cx = (cropLeft + px * zoomCropWidth).toInt(); val cy = (cropTop + py * zoomCropHeight).toInt()
+        val half = max(1, min(zoomCropWidth, zoomCropHeight) / 12)
+        val rect = Rect(max(active.left, cx - half), max(active.top, cy - half), min(active.right, cx + half), min(active.bottom, cy + half))
+        afMode = CaptureRequest.CONTROL_AF_MODE_AUTO
+        focusRegion = MeteringPoint(px, py)
+        manualFocusDistance = null
+        requestBuilder!!.set(CaptureRequest.LENS_FOCUS_DISTANCE, null)
+        requestBuilder!!.set(CaptureRequest.CONTROL_AF_MODE, afMode)
+        requestBuilder!!.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(android.hardware.camera2.params.MeteringRectangle(rect, 1000)))
+        requestBuilder!!.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+        captureOnce(callback) { result ->
+            val state = result?.get(CaptureResult.CONTROL_AF_STATE)
+            callback(if (result == null) Result("failed", reason = "No camera result received") else Result("applied", JSONObject().put("x", px).put("y", py).put("state", afStateName(state)), state == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED || state == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED))
+        }
+        null
+    }
+
+    private fun afStateName(state: Int?): String = when (state) {
+        CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED -> "focused"
+        CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED -> "not-focused"
+        CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED -> "focused"
+        CaptureResult.CONTROL_AF_STATE_PASSIVE_UNFOCUSED -> "not-focused"
+        else -> "unknown"
+    }
+
+    private fun applyZoom(builder: CaptureRequest.Builder, characteristics: CameraCharacteristics, value: Float) {
+        if (android.os.Build.VERSION.SDK_INT >= 30 && characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) != null)
+            builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, value)
+        else {
+            val active = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
+            val ratio = value.coerceAtLeast(1f)
+            val cropWidth = (active.width() / ratio).toInt(); val cropHeight = (active.height() / ratio).toInt()
+            val left = active.left + (active.width() - cropWidth) / 2; val top = active.top + (active.height() - cropHeight) / 2
+            builder.set(CaptureRequest.SCALER_CROP_REGION, Rect(left, top, left + cropWidth, top + cropHeight))
+        }
+    }
+
+    private fun withCamera(callback: (Result) -> Unit, action: (CameraCharacteristics) -> Result?) {
+        val currentHandler = handler ?: return callback(Result("failed", reason = "Camera is not running"))
+        currentHandler.post {
+            val id = cameraId ?: return@post callback(Result("failed", reason = "Camera is not ready"))
+            try {
+                val result = action(cameraManager.getCameraCharacteristics(id))
+                if (result != null) callback(result)
+            } catch (error: Exception) { callback(Result("failed", reason = error.message ?: "Camera command failed")) }
+        }
+    }
+
+    private fun captureOnce(callback: (Result) -> Unit, complete: (TotalCaptureResult?) -> Unit) {
+        val captureSession = session ?: return callback(Result("failed", reason = "Camera is not ready"))
+        try {
+            val request = requestBuilder!!.build()
+            captureSession.capture(request, object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) = complete(result)
+                override fun onCaptureFailed(session: CameraCaptureSession, request: CaptureRequest, failure: android.hardware.camera2.CaptureFailure) = callback(Result("failed", reason = failure.reason.toString()))
+            }, handler)
+            requestBuilder!!.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
+            updateRepeating()
+        } catch (error: Exception) { callback(Result("failed", reason = error.message ?: "Camera command failed")) }
+    }
+
+    override fun stopCapture() {
+        stopping.set(true)
+        val done = java.util.concurrent.CountDownLatch(1)
+        handler?.post {
+            try { session?.stopRepeating() } catch (_: Exception) {}
+            session?.close(); session = null
+            camera?.close(); camera = null
+            surface?.release(); surface = null
+            requestBuilder = null
+            if (captureStarted) observer?.onCapturerStopped()
+            captureStarted = false
+            done.countDown()
+        }
+        if (thread != null) {
+            try { done.await(2, java.util.concurrent.TimeUnit.SECONDS) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+            thread?.quitSafely(); thread = null; handler = null
+        }
+    }
+
+    override fun changeCaptureFormat(width: Int, height: Int, framerate: Int) {
+        if (this.width == width && this.height == height && fps == framerate) return
+        val id = cameraId ?: return
+        this.width = width; this.height = height; fps = framerate
+        val currentHandler = handler ?: return
+        currentHandler.post { session?.close(); camera?.close(); session = null; camera = null; openCamera(id) }
+    }
+
+    override fun dispose() { stopCapture(); textureHelper?.stopListening(); textureHelper = null; observer = null }
+    override fun isScreencast() = false
+
+    companion object {
+        fun defaultCameraId(context: Context): String? {
+            val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            return manager.cameraIdList.firstOrNull { manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK }
+                ?: manager.cameraIdList.firstOrNull()
+        }
+    }
+}

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { chromium } from 'playwright-core';
+import WebSocket from 'ws';
 
 let server;
 let browser;
@@ -89,7 +90,7 @@ test('Studio keeps two independent feeds playing while the Target phone changes'
       return video.videoWidth === 160 && video.videoHeight === 90 && video.currentTime > 0.5;
     }, { id: ids[index % 2], studioPage: index < 2 }, { timeout: 15000 })));
     const before = await Promise.all(ids.map(id => studio.locator(`[data-phone-id="${id}"] video`).evaluate(video => video.currentTime)));
-    await studio.locator(`[data-phone-id="${ids[1]}"] button`).click();
+    await studio.locator(`[data-phone-id="${ids[1]}"] button[aria-label^="Make Target"]`).click();
     assert.equal(await studio.locator('[aria-pressed="true"]').getAttribute('data-phone-id'), ids[1]);
     await Promise.all(ids.map((id, index) => studio.waitForFunction(({ id, start }) => document.querySelector(`[data-phone-id="${id}"] video`).currentTime > start + 0.5, { id, start: before[index] }, { timeout: 10000 })));
     const pixelSamples = await Promise.all(videos.map((page, index) => page.locator(index < 2 ? `[data-phone-id="${ids[index]}"] video` : 'video').evaluate(video => {
@@ -106,6 +107,74 @@ test('Studio keeps two independent feeds playing while the Target phone changes'
   } finally {
     await Promise.all(phones.map(phone => phone.evaluate(() => { clearInterval(window.frameTimer); window.testMedia?.track.stop(); window.testMedia?.socket.close(); for (const peer of window.testMedia?.peers.values() ?? []) peer.close(); }).catch(() => {})));
     await Promise.all([studio, ...phones, ...receivers].map(page => page.close()));
+  }
+});
+
+test('camera controls report capabilities and send commands only to the Target phone', async () => {
+  const ids = [`control-a-${Date.now()}`, `control-b-${Date.now()}`];
+  const studio = await browser.newPage();
+  const phones = [];
+  const received = new Map();
+  const pending = new Map();
+  const connectFakePhone = async id => {
+    const socket = new WebSocket(`${base.replace('http', 'ws')}/?role=phone&id=${id}`);
+    phones.push(socket);
+    received.set(id, []);
+    socket.on('message', raw => {
+      const message = JSON.parse(raw.toString());
+      received.get(id).push(message);
+      const waiters = pending.get(`${id}:${message.type}`) ?? [];
+      waiters.shift()?.(message);
+      if (message.type === 'camera-capabilities-request') socket.send(JSON.stringify({
+        type: 'camera-capabilities', selectedCamera: 'back-0', cameras: [
+          { id: 'back-0', facing: 'back', focalLengthsMm: [4.2], physicalLenses: [], physicalLensSelectionAvailable: false, autofocus: true, focusLock: true, manualFocus: true, minFocusDistanceDiopters: 8, tapToFocus: true, zoom: { available: true, min: 1, max: 4, type: 'sensor' } },
+          { id: 'front-0', facing: 'front', focalLengthsMm: [2.8], physicalLenses: [], physicalLensSelectionAvailable: false, autofocus: false, focusLock: false, manualFocus: false, minFocusDistanceDiopters: 0, tapToFocus: false, zoom: { available: false, min: 1, max: 1, type: 'sensor' } }
+        ]
+      }));
+      if (message.type === 'camera-command') socket.send(JSON.stringify({ type: 'camera-result', commandId: message.commandId, control: message.control, status: 'applied', applied: message.value ?? 'focused', confirmed: true }));
+    });
+    await once(socket, 'open');
+    socket.send(JSON.stringify({ type: 'camera-capabilities', selectedCamera: 'back-0', cameras: [
+      { id: 'back-0', facing: 'back', focalLengthsMm: [4.2], physicalLenses: [], physicalLensSelectionAvailable: false, autofocus: true, focusLock: true, manualFocus: true, minFocusDistanceDiopters: 8, tapToFocus: true, zoom: { available: true, min: 1, max: 4, type: 'sensor' } },
+      { id: 'front-0', facing: 'front', focalLengthsMm: [2.8], physicalLenses: [], physicalLensSelectionAvailable: false, autofocus: false, focusLock: false, manualFocus: false, minFocusDistanceDiopters: 0, tapToFocus: false, zoom: { available: false, min: 1, max: 1, type: 'sensor' } }
+    ] }));
+    return socket;
+  };
+  const waitMessage = (id, type) => new Promise(resolve => {
+    const match = received.get(id).find(message => message.type === type && !message.__consumed);
+    if (match) { match.__consumed = true; resolve(match); return; }
+    const key = `${id}:${type}`;
+    pending.set(key, [...(pending.get(key) ?? []), resolve]);
+  });
+  try {
+    await studio.goto(base);
+    for (const id of ids) {
+      await studio.locator('#phoneId').fill(id);
+      await studio.locator('#addFeed').click();
+      await connectFakePhone(id);
+      await studio.waitForFunction(id => document.querySelector(`[data-phone-id="${id}"] [aria-label^="Select camera"]`).options.length === 2, id);
+    }
+
+    const first = studio.locator(`[data-phone-id="${ids[0]}"]`);
+    const second = studio.locator(`[data-phone-id="${ids[1]}"]`);
+    assert.equal(await first.locator('[aria-label^="Select camera"]').isEnabled(), true);
+    assert.equal(await second.locator('[aria-label^="Select camera"]').isEnabled(), false);
+    await first.locator('[aria-label^="Select camera"]').selectOption('front-0');
+    assert.equal((await waitMessage(ids[0], 'camera-command')).control, 'camera');
+    assert.equal(received.get(ids[1]).some(message => message.type === 'camera-command'), false);
+    await second.locator('button[aria-pressed="false"]').click();
+    assert.equal(await second.locator('[aria-label^="Select camera"]').isEnabled(), true);
+    await second.locator('input[type=range]').first().evaluate(input => { input.value = '2.5'; input.dispatchEvent(new Event('change', { bubbles: true })); });
+    const zoom = await waitMessage(ids[1], 'camera-command');
+    assert.equal(zoom.control, 'zoom');
+    assert.equal(zoom.value, 2.5);
+    assert.equal(received.get(ids[0]).filter(message => message.type === 'camera-command').length, 1);
+    await second.locator('.camera-result').waitFor({ state: 'visible' });
+    await studio.waitForFunction(id => /applied/.test(document.querySelector(`[data-phone-id="${id}"] .camera-result`).textContent), ids[1]);
+    assert.match(await second.locator('.camera-result').textContent(), /applied/);
+  } finally {
+    await studio.close();
+    phones.forEach(phone => phone.close());
   }
 });
 

@@ -66,6 +66,30 @@ test('a reconnected viewer receives viewer-ready so the phone can offer on a fre
   } finally { phone.close(); }
 });
 
+test('camera commands and results stay on the matching phone feed', async () => {
+  const id = `camera-${Date.now()}`;
+  const studio = await connect('studio', id);
+  const otherStudio = await connect('studio', `${id}-other`);
+  const phone = await connect('phone', id);
+  const otherPhone = await connect('phone', `${id}-other`);
+  try {
+    const request = next(phone, 'camera-capabilities-request');
+    studio.send(JSON.stringify({ type: 'camera-capabilities-request' }));
+    assert.equal((await request).type, 'camera-capabilities-request');
+    const command = next(phone, 'camera-command');
+    studio.send(JSON.stringify({ type: 'camera-command', commandId: 'cmd-1', control: 'zoom', value: 2 }));
+    assert.equal((await command).commandId, 'cmd-1');
+    const capability = next(studio, 'camera-capabilities');
+    phone.send(JSON.stringify({ type: 'camera-capabilities', cameras: [] }));
+    assert.deepEqual((await capability).cameras, []);
+    const result = next(studio, 'camera-result');
+    phone.send(JSON.stringify({ type: 'camera-result', commandId: 'cmd-1', status: 'failed', reason: 'unsupported' }));
+    assert.equal((await result).commandId, 'cmd-1');
+    assert.equal(queues.get(otherPhone).some(message => message.type === 'camera-command'), false);
+    assert.equal(queues.get(otherStudio).some(message => message.type === 'camera-result'), false);
+  } finally { studio.close(); otherStudio.close(); phone.close(); otherPhone.close(); }
+});
+
 test('Studio and OBS receive the phone offer/answer and offline state for their own feed', async () => {
   const id = `transport-${Date.now()}`;
   const studio = await connect('studio', id);

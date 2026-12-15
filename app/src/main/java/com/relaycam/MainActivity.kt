@@ -17,8 +17,6 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
-import org.webrtc.Camera2Enumerator
-import org.webrtc.CameraVideoCapturer
 import org.webrtc.DefaultVideoDecoderFactory
 import org.webrtc.DefaultVideoEncoderFactory
 import org.webrtc.EglBase
@@ -43,7 +41,8 @@ class MainActivity : Activity() {
     private lateinit var preview: SurfaceViewRenderer
     private var socket: WebSocket? = null
     private var factory: PeerConnectionFactory? = null
-    private var capturer: CameraVideoCapturer? = null
+    private var capturer: NativeCameraCapturer? = null
+    private var selectedCamera: String? = null
     private var videoSource: VideoSource? = null
     private var videoTrack: VideoTrack? = null
     private var egl: EglBase? = null
@@ -88,17 +87,20 @@ class MainActivity : Activity() {
                 .setVideoEncoderFactory(DefaultVideoEncoderFactory(egl!!.eglBaseContext, true, true))
                 .setVideoDecoderFactory(DefaultVideoDecoderFactory(egl!!.eglBaseContext))
                 .createPeerConnectionFactory()
-            val enumerator = Camera2Enumerator(this)
-            val camera = enumerator.deviceNames.firstOrNull { enumerator.isBackFacing(it) } ?: enumerator.deviceNames.first()
-            capturer = enumerator.createCapturer(camera, null)
+            val camera = NativeCameraCapturer.defaultCameraId(this) ?: error("No camera is available")
+            selectedCamera = camera
+            capturer = NativeCameraCapturer(this)
             textureHelper = SurfaceTextureHelper.create("CaptureThread", egl!!.eglBaseContext)
             val source = factory!!.createVideoSource(false)
             videoSource = source
-            capturer!!.initialize(textureHelper, this, source.capturerObserver)
+            capturer!!.initialize(textureHelper!!, this, source.capturerObserver)
             capturer!!.startCapture(1280, 720, 30)
             videoTrack = factory!!.createVideoTrack("relaycam-video", source).also { it.addSink(preview) }
             socket = http.newWebSocket(Request.Builder().url("ws://$host/?role=phone&id=$id").build(), object : WebSocketListener() {
-                override fun onOpen(webSocket: WebSocket, response: Response) { runOnUiThread { status.text = "Camera on · waiting for receiver" } }
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    sendCameraCapabilities()
+                    runOnUiThread { status.text = "Camera on · waiting for receiver" }
+                }
                 override fun onMessage(webSocket: WebSocket, text: String) { handleSignal(JSONObject(text)) }
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) { runOnUiThread { status.text = "Offline · ${t.message ?: "connection failed"}" } }
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { runOnUiThread { status.text = "Offline" } }
@@ -110,8 +112,51 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun sendCameraCapabilities() {
+        val capabilities = capturer?.cameraCapabilities() ?: return
+        capabilities.put("type", "camera-capabilities")
+        socket?.send(capabilities.toString())
+    }
+
+    private fun handleCameraCommand(message: JSONObject) {
+        val commandId = message.optString("commandId")
+        val control = message.optString("control")
+        val value = message.opt("value")
+        val result: (NativeCameraCapturer.Result) -> Unit = { outcome ->
+            val response = JSONObject().put("type", "camera-result").put("commandId", commandId)
+                .put("status", outcome.status).put("control", control).put("confirmed", outcome.confirmed)
+            if (message.has("value")) response.put("requested", message.get("value"))
+            if (control == "tap-focus") response.put("requested", JSONObject().put("x", message.optDouble("x")).put("y", message.optDouble("y")))
+            outcome.applied?.let { response.put("applied", it) }
+            outcome.reason?.let { response.put("reason", it) }
+            socket?.send(response.toString())
+        }
+        val activeCapturer = capturer
+        if (activeCapturer == null) {
+            result(NativeCameraCapturer.Result("failed", reason = "Camera is not running"))
+            return
+        }
+        when (control) {
+            "camera" -> if (value is String) activeCapturer.selectCamera(value) { selected ->
+                if (selected.status == "applied") {
+                    selectedCamera = value
+                    sendCameraCapabilities()
+                }
+                result(selected)
+            } else result(NativeCameraCapturer.Result("failed", reason = "Camera ID must be a string"))
+            "zoom" -> activeCapturer.setZoom(message.optDouble("value", Double.NaN).toFloat(), result)
+            "autofocus" -> activeCapturer.setAutofocus(result)
+            "focus-lock" -> activeCapturer.lockFocus(result)
+            "manual-focus" -> activeCapturer.setManualFocus(message.optDouble("value", Double.NaN).toFloat(), result)
+            "tap-focus" -> activeCapturer.tapToFocus(message.optDouble("x", Double.NaN).toFloat(), message.optDouble("y", Double.NaN).toFloat(), result)
+            else -> result(NativeCameraCapturer.Result("failed", reason = "Unsupported camera control: $control"))
+        }
+    }
+
     private fun handleSignal(message: JSONObject) {
         val type = message.optString("type")
+        if (type == "camera-capabilities-request") { sendCameraCapabilities(); return }
+        if (type == "camera-command") { handleCameraCommand(message); return }
         val viewer = message.optString("viewer")
         if (type == "viewer-ready" && viewer in listOf("studio", "obs")) {
             peers.remove(viewer)?.close()
@@ -176,6 +221,7 @@ class MainActivity : Activity() {
         peers.values.forEach { it.close() }; peers.clear()
         try { capturer?.stopCapture() } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
         capturer?.dispose(); capturer = null
+        selectedCamera = null
         videoTrack?.dispose(); videoTrack = null
         videoSource?.dispose(); videoSource = null
         textureHelper?.dispose(); textureHelper = null

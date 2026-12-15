@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>RelayCam Studio</title>
   <style>
-    :root{color-scheme:dark;font:16px system-ui,sans-serif;background:#111827;color:#f3f4f6}body{margin:0;padding:2rem}main{max-width:1100px;margin:auto}h1{margin-bottom:.3rem}.muted{color:#9ca3af}.add-feed,.feed{padding:1rem;background:#1f2937;border:1px solid #374151;border-radius:12px;margin:1rem 0}.add-feed{display:flex;gap:.6rem;align-items:end;flex-wrap:wrap}label{display:grid;gap:.35rem}input,button{font:inherit;min-block-size:44px;padding:.65rem .8rem;border-radius:8px;border:1px solid #4b5563}button{background:#374151;color:inherit;cursor:pointer}button:hover{background:#4b5563}button[aria-pressed=true]{background:#0f766e;border-color:#2dd4bf}button:focus-visible,input:focus-visible{outline:3px solid #2dd4bf;outline-offset:2px}.feeds{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,440px),1fr));gap:1rem}.feed{margin:0}.feed header{display:flex;justify-content:space-between;gap:1rem;align-items:center}.feed h2{font-size:1.1rem;margin:.2rem 0}.status{color:#fbbf24;min-height:1.5em}video{display:block;width:100%;aspect-ratio:16/9;background:#030712;object-fit:contain}.obs-url{overflow-wrap:anywhere;color:#cbd5e1;font-size:.9rem}.empty{color:#9ca3af;padding:1rem 0}
+    :root{color-scheme:dark;font:16px system-ui,sans-serif;background:#111827;color:#f3f4f6}body{margin:0;padding:2rem}main{max-width:1100px;margin:auto}h1{margin-bottom:.3rem}.muted{color:#9ca3af}.add-feed,.feed{padding:1rem;background:#1f2937;border:1px solid #374151;border-radius:12px;margin:1rem 0}.add-feed{display:flex;gap:.6rem;align-items:end;flex-wrap:wrap}label{display:grid;gap:.35rem}input,button{font:inherit;min-block-size:44px;padding:.65rem .8rem;border-radius:8px;border:1px solid #4b5563}button{background:#374151;color:inherit;cursor:pointer}button:hover{background:#4b5563}button[aria-pressed=true]{background:#0f766e;border-color:#2dd4bf}button:focus-visible,input:focus-visible{outline:3px solid #2dd4bf;outline-offset:2px}.feeds{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,440px),1fr));gap:1rem}.feed{margin:0}.feed header{display:flex;justify-content:space-between;gap:1rem;align-items:center}.feed h2{font-size:1.1rem;margin:.2rem 0}.status{color:#fbbf24;min-height:1.5em}video{display:block;width:100%;aspect-ratio:16/9;background:#030712;object-fit:contain}.obs-url{overflow-wrap:anywhere;color:#cbd5e1;font-size:.9rem}.camera-controls{display:grid;gap:.5rem;margin-top:.75rem;padding-top:.75rem;border-top:1px solid #374151}.camera-controls select{max-width:100%;background:#1f2937;color:inherit}.camera-capabilities,.camera-result{margin:0;color:#cbd5e1;font-size:.9rem}.camera-controls fieldset{display:flex;gap:.65rem;align-items:center;flex-wrap:wrap;border:0;padding:0;margin:.25rem 0}.camera-controls label{display:flex;gap:.5rem;align-items:center}.camera-controls input[type=range]{width:min(240px,55vw);accent-color:#2dd4bf}.camera-controls button{min-height:40px}.camera-controls button:disabled,.camera-controls input:disabled{opacity:.5}.empty{color:#9ca3af;padding:1rem 0}
   </style>
 </head>
 <body>
@@ -25,13 +25,16 @@
     const form = $('#addPhoneForm');
     const idInput = $('#phoneId');
     const feedList = $('#feeds');
+    let targetPhoneId = null;
 
     function setTarget(id) {
+      targetPhoneId = id;
       for (const [phoneId, feed] of feeds) {
         const selected = phoneId === id;
         feed.target.setAttribute('aria-pressed', String(selected));
         feed.target.textContent = selected ? 'Target' : 'Make Target';
         feed.target.setAttribute('aria-label', `${selected ? 'Target' : 'Make Target'} phone ${phoneId}`);
+        updateCameraControls(feed);
       }
     }
 
@@ -62,18 +65,109 @@
       const obsLabel = document.createElement('p');
       obsLabel.className = 'obs-url';
       obsLabel.textContent = `OBS Browser Source: ${location.origin}/obs?id=${encodeURIComponent(id)}`;
-      card.append(header, status, video, obsLabel);
+      const controls = document.createElement('section');
+      controls.className = 'camera-controls';
+      controls.setAttribute('aria-label', `Camera controls for ${id}`);
+      const capability = document.createElement('p');
+      capability.className = 'camera-capabilities';
+      capability.textContent = 'Camera capabilities: waiting for phone…';
+      const cameraSelect = document.createElement('select');
+      cameraSelect.setAttribute('aria-label', `Select camera for ${id}`);
+      cameraSelect.disabled = true;
+      const zoom = document.createElement('label');
+      zoom.textContent = 'Zoom';
+      const zoomRange = document.createElement('input');
+      zoomRange.type = 'range';
+      zoomRange.disabled = true;
+      zoom.append(zoomRange);
+      const zoomValue = document.createElement('output');
+      zoomValue.textContent = 'Unavailable';
+      zoom.append(zoomValue);
+      const focusActions = document.createElement('fieldset');
+      const autofocus = document.createElement('button');
+      autofocus.type = 'button';
+      autofocus.textContent = 'Autofocus';
+      autofocus.disabled = true;
+      const focusLock = document.createElement('button');
+      focusLock.type = 'button';
+      focusLock.textContent = 'Lock focus';
+      focusLock.disabled = true;
+      focusActions.append(autofocus, focusLock);
+      const manualFocus = document.createElement('label');
+      manualFocus.textContent = 'Manual focus distance';
+      const focusRange = document.createElement('input');
+      focusRange.type = 'range';
+      focusRange.min = '0';
+      focusRange.step = '0.1';
+      focusRange.disabled = true;
+      manualFocus.append(focusRange);
+      const focusValue = document.createElement('output');
+      focusValue.textContent = 'Unavailable';
+      manualFocus.append(focusValue);
+      const unavailable = document.createElement('p');
+      unavailable.className = 'camera-unavailable';
+      unavailable.textContent = 'Camera controls unavailable';
+      const result = document.createElement('p');
+      result.className = 'camera-result';
+      result.setAttribute('role', 'status');
+      controls.append(capability, cameraSelect, zoom, focusActions, manualFocus, unavailable, result);
+      card.append(header, status, video, obsLabel, controls);
       feedList.append(card);
-      feeds.set(id, { card, status, target, video, socket: null, peer: null });
-      if (feeds.size === 1) setTarget(id);
-      connect(id, feeds.get(id));
+      const feed = { card, status, target, video, socket: null, peer: null, capability, cameraSelect, zoomRange, zoomValue, autofocus, focusLock, focusRange, focusValue, result, cameraCapabilities: [], selectedCamera: null, pending: new Map(), unavailable };
+      feeds.set(id, feed);
+      cameraSelect.addEventListener('change', () => sendCameraCommand(id, 'camera', cameraSelect.value));
+      zoomRange.addEventListener('change', () => sendCameraCommand(id, 'zoom', Number(zoomRange.value)));
+      focusRange.addEventListener('change', () => sendCameraCommand(id, 'manual-focus', Number(focusRange.value)));
+      autofocus.addEventListener('click', () => sendCameraCommand(id, 'autofocus'));
+      focusLock.addEventListener('click', () => sendCameraCommand(id, 'focus-lock'));
+      video.addEventListener('click', event => {
+        const selectedCamera = feed.cameraCapabilities.find(camera => camera.id === feed.selectedCamera);
+        if (!selectedCamera?.tapToFocus) return;
+        const bounds = video.getBoundingClientRect();
+        const rect = video.videoWidth / video.videoHeight > bounds.width / bounds.height
+          ? { left: bounds.left, top: bounds.top + (bounds.height - bounds.width * video.videoHeight / video.videoWidth) / 2, width: bounds.width, height: bounds.width * video.videoHeight / video.videoWidth }
+          : { left: bounds.left + (bounds.width - bounds.height * video.videoWidth / video.videoHeight) / 2, top: bounds.top, width: bounds.height * video.videoWidth / video.videoHeight, height: bounds.height };
+        sendCameraCommand(id, 'tap-focus', { x: (event.clientX - rect.left) / rect.width, y: (event.clientY - rect.top) / rect.height });
+      });
+      setTarget(feeds.size === 1 ? id : targetPhoneId);
+      connect(id, feed);
+    }
+
+    function updateCameraControls(feed) {
+      const targeted = feed.target.getAttribute('aria-pressed') === 'true';
+      const camera = feed.cameraCapabilities.find(item => item.id === feed.selectedCamera);
+      feed.cameraSelect.disabled = !targeted || !feed.cameraSelect.options.length;
+      feed.cameraSelect.value = camera?.id ?? '';
+      feed.zoomRange.disabled = !targeted || !camera?.zoom?.available;
+      feed.autofocus.disabled = !targeted || !camera?.autofocus;
+      feed.focusLock.disabled = !targeted || !camera?.focusLock;
+      feed.focusRange.disabled = !targeted || !camera?.manualFocus;
+      feed.unavailable.hidden = !targeted || !camera;
+      if (camera) feed.unavailable.textContent = [
+        !camera.autofocus && 'Autofocus unavailable', !camera.focusLock && 'Focus lock unavailable',
+        !camera.manualFocus && 'Manual focus unavailable', !camera.tapToFocus && 'Tap-to-focus unavailable',
+        !camera.zoom?.available && 'Zoom unavailable',
+        !camera.physicalLensSelectionAvailable && `Physical lens selection unavailable${camera.physicalLenses?.length ? ` · reported IDs: ${camera.physicalLenses.join(', ')}` : ''}`
+      ].filter(Boolean).join(' · ');
+    }
+
+    function sendCameraCommand(id, control, value) {
+      const feed = feeds.get(id);
+      if (!feed || feed.target.getAttribute('aria-pressed') !== 'true' || feed.socket?.readyState !== WebSocket.OPEN) return;
+      const commandId = crypto.randomUUID();
+      feed.pending.set(commandId, { control, value });
+      feed.result.textContent = `Applying ${control}…`;
+      feed.socket.send(JSON.stringify({ type: 'camera-command', commandId, control, ...(control === 'tap-focus' ? value : { value }) }));
     }
 
     function connect(id, feed) {
       const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
       const socket = new WebSocket(`${protocol}//${location.host}/?role=studio&id=${encodeURIComponent(id)}`);
       feed.socket = socket;
-      socket.addEventListener('open', () => { feed.status.textContent = 'Waiting for phone…'; });
+      socket.addEventListener('open', () => {
+        feed.status.textContent = 'Waiting for phone…';
+        socket.send(JSON.stringify({ type: 'camera-capabilities-request' }));
+      });
       socket.addEventListener('close', () => {
         feed.status.textContent = 'Offline';
         feed.video.srcObject = null;
@@ -86,6 +180,62 @@
       });
       socket.addEventListener('message', async event => {
         const message = JSON.parse(event.data);
+        if (message.type === 'camera-capabilities') {
+          feed.cameraCapabilities = message.cameras ?? [];
+          feed.cameraSelect.replaceChildren(...feed.cameraCapabilities.map(camera => {
+            const option = document.createElement('option');
+            option.value = camera.id;
+            option.textContent = `${camera.facing} camera · ${camera.id}${camera.focalLengthsMm?.length ? ` · ${camera.focalLengthsMm.join('/')} mm` : ''}`;
+            option.selected = camera.id === message.selectedCamera;
+            return option;
+          }));
+          feed.selectedCamera = message.selectedCamera;
+          const selected = feed.cameraCapabilities.find(camera => camera.id === feed.selectedCamera);
+          if (selected) {
+            feed.zoomRange.min = selected.zoom?.min ?? '1';
+            feed.zoomRange.max = selected.zoom?.max ?? '1';
+            feed.zoomRange.step = '0.1';
+            feed.zoomRange.value = selected.zoom?.min ?? '1';
+            feed.zoomValue.textContent = selected.zoom?.available ? `${selected.zoom.type} zoom · ${selected.zoom.min}–${selected.zoom.max}×` : 'Unavailable';
+            feed.focusRange.max = selected.minFocusDistanceDiopters ?? '0';
+            feed.focusRange.value = '0';
+            feed.focusValue.textContent = selected.manualFocus ? `0–${selected.minFocusDistanceDiopters} diopters` : 'Unavailable';
+            const unavailable = [
+              !selected.autofocus && 'autofocus', !selected.focusLock && 'focus lock',
+              !selected.manualFocus && 'manual focus', !selected.tapToFocus && 'tap-to-focus',
+              !selected.physicalLensSelectionAvailable && (selected.physicalLenses?.length ? `physical lens switching (${selected.physicalLenses.join(', ')})` : 'additional physical lenses')
+            ].filter(Boolean);
+            feed.capability.textContent = `${selected.facing} camera · ${selected.focalLengthsMm?.join('/')} mm · ${selected.zoom?.available ? `${selected.zoom.type} zoom available` : 'zoom unavailable'} · ${unavailable.length ? `Unavailable: ${unavailable.join(', ')}` : 'Focus controls available'}`;
+          } else feed.capability.textContent = 'No camera capabilities reported';
+          updateCameraControls(feed);
+          return;
+        }
+        if (message.type === 'camera-result') {
+          const pending = feed.pending.get(message.commandId);
+          feed.pending.delete(message.commandId);
+          if (!pending) return;
+          if (message.status === 'failed') {
+            feed.result.textContent = `${message.control} failed: ${message.reason}`;
+            if (message.control === 'camera' && feed.selectedCamera) feed.cameraSelect.value = feed.selectedCamera;
+          } else {
+            const adjusted = pending.value !== undefined && message.applied !== undefined && Number(message.applied) !== Number(pending.value);
+            feed.result.textContent = message.confirmed
+              ? `${message.control} ${adjusted ? `adjusted · applied ${typeof message.applied === 'object' ? JSON.stringify(message.applied) : message.applied}` : `applied · ${message.applied === undefined ? 'confirmed' : typeof message.applied === 'object' ? JSON.stringify(message.applied) : message.applied}`}`
+              : `${message.control} accepted · applied value unconfirmed${message.applied !== undefined ? ` · reported ${message.applied}` : ''}`;
+            if (message.control === 'camera') feed.selectedCamera = message.applied;
+            if (message.control === 'zoom' && message.applied !== undefined) {
+              feed.zoomRange.value = message.applied;
+              feed.zoomValue.textContent = `${feed.cameraCapabilities.find(item => item.id === feed.selectedCamera)?.zoom?.type ?? 'Zoom'} zoom · ${message.applied}×`;
+            }
+            if (message.control === 'manual-focus' && message.applied !== undefined) {
+              feed.focusRange.value = message.applied;
+              feed.focusValue.textContent = `${message.applied} diopters applied`;
+            }
+            if (message.control === 'camera') feed.socket.send(JSON.stringify({ type: 'camera-capabilities-request' }));
+          }
+          updateCameraControls(feed);
+          return;
+        }
         if (message.type === 'phone-state') {
           feed.status.textContent = message.state === 'connected' ? 'Connected · waiting for video' : 'Offline';
           if (message.state === 'offline') {

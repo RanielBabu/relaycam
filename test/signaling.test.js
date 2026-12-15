@@ -48,6 +48,24 @@ function next(socket, type) {
   });
 }
 
+test('a reconnected viewer receives viewer-ready so the phone can offer on a fresh peer', async () => {
+  const id = `reconnect-${Date.now()}`;
+  const phone = await connect('phone', id);
+  const firstViewer = await connect('studio', id);
+  try {
+    assert.equal((await next(phone, 'viewer-ready')).viewer, 'studio');
+    firstViewer.close();
+    await new Promise(resolve => setTimeout(resolve, 50));
+    const viewer = await connect('studio', id);
+    try {
+      assert.equal((await next(phone, 'viewer-ready')).viewer, 'studio');
+      const offer = next(viewer, 'offer');
+      phone.send(JSON.stringify({ type: 'offer', viewer: 'studio', sdp: 'fresh-offer' }));
+      assert.equal((await offer).sdp, 'fresh-offer');
+    } finally { viewer.close(); }
+  } finally { phone.close(); }
+});
+
 test('Studio and OBS receive the phone offer/answer and offline state for their own feed', async () => {
   const id = `transport-${Date.now()}`;
   const studio = await connect('studio', id);

@@ -1,15 +1,127 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>RelayCam Studio</title>
-<style>body{font:16px system-ui;background:#111827;color:#f3f4f6;margin:2rem}main{max-width:960px;margin:auto}video{width:100%;background:#030712;aspect-ratio:16/9}.state{color:#fbbf24}.card{padding:1rem;background:#1f2937;border-radius:12px;margin:1rem 0}button,input{font:inherit;padding:.6rem}</style></head>
-<body><main><h1>RelayCam Studio</h1><p>Phone feeds · local network</p><div class="card"><label>Phone ID <input id="phoneId" value="phone-1"></label> <button id="connect">Connect receiver</button><p id="status" class="state">Offline</p><video id="feed" autoplay playsinline muted></video></div><p>OBS Browser Source URL: <code id="obsUrl"></code></p></main><script type="module">
-const $=s=>document.querySelector(s), idInput=$('#phoneId'), video=$('#feed'), status=$('#status');
-$('#obsUrl').textContent=`${location.origin}/obs?id=${encodeURIComponent(idInput.value)}`;
-idInput.oninput=()=>$('#obsUrl').textContent=`${location.origin}/obs?id=${encodeURIComponent(idInput.value)}`;
-$('#connect').onclick=()=>connect(idInput.value.trim());
-video.onplaying=()=>{status.textContent='Connected · receiving video'};
-video.onwaiting=()=>{if(video.srcObject)status.textContent='Connected · waiting for video'};
-function connect(id){if(!id)return;const ws=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/?role=studio&id=${encodeURIComponent(id)}`);let pc;
-ws.onopen=()=>{status.textContent='Waiting for phone…';status.className='state'};
-ws.onmessage=async e=>{const m=JSON.parse(e.data);if(m.type==='phone-state'){status.textContent=m.state==='connected'?'Connected · waiting for video':'Offline';if(m.state==='offline'){video.srcObject=null;pc?.close();pc=null}return}if(m.type==='offer'){pc?.close();pc=new RTCPeerConnection({iceServers:[]});pc.ontrack=e=>{video.srcObject=e.streams[0];status.textContent='Connected · waiting for video'};pc.onicecandidate=e=>e.candidate&&ws.send(JSON.stringify({type:'ice',candidate:e.candidate,viewer:'studio'}));await pc.setRemoteDescription(m);const answer=await pc.createAnswer();await pc.setLocalDescription(answer);ws.send(JSON.stringify({type:'answer',sdp:answer.sdp,viewer:'studio'}))}if(m.type==='ice'&&pc)await pc.addIceCandidate(m.candidate)};
-}
-</script></body></html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>RelayCam Studio</title>
+  <style>
+    :root{color-scheme:dark;font:16px system-ui,sans-serif;background:#111827;color:#f3f4f6}body{margin:0;padding:2rem}main{max-width:1100px;margin:auto}h1{margin-bottom:.3rem}.muted{color:#9ca3af}.add-feed,.feed{padding:1rem;background:#1f2937;border:1px solid #374151;border-radius:12px;margin:1rem 0}.add-feed{display:flex;gap:.6rem;align-items:end;flex-wrap:wrap}label{display:grid;gap:.35rem}input,button{font:inherit;min-block-size:44px;padding:.65rem .8rem;border-radius:8px;border:1px solid #4b5563}button{background:#374151;color:inherit;cursor:pointer}button:hover{background:#4b5563}button[aria-pressed=true]{background:#0f766e;border-color:#2dd4bf}button:focus-visible,input:focus-visible{outline:3px solid #2dd4bf;outline-offset:2px}.feeds{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,440px),1fr));gap:1rem}.feed{margin:0}.feed header{display:flex;justify-content:space-between;gap:1rem;align-items:center}.feed h2{font-size:1.1rem;margin:.2rem 0}.status{color:#fbbf24;min-height:1.5em}video{display:block;width:100%;aspect-ratio:16/9;background:#030712;object-fit:contain}.obs-url{overflow-wrap:anywhere;color:#cbd5e1;font-size:.9rem}.empty{color:#9ca3af;padding:1rem 0}
+  </style>
+</head>
+<body>
+  <main>
+    <h1>RelayCam Studio</h1>
+    <p class="muted">Independent phone feeds · local network</p>
+    <form class="add-feed" id="addPhoneForm">
+      <label for="phoneId">Phone ID <input id="phoneId" name="phoneId" value="phone-1" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="done" required></label>
+      <button id="addFeed" type="submit">Add phone feed</button>
+    </form>
+    <p id="empty" class="empty">Add a phone ID to connect its feed.</p>
+    <section class="feeds" id="feeds" aria-label="Phone feeds"></section>
+  </main>
+  <script type="module">
+    const $ = selector => document.querySelector(selector);
+    const feeds = new Map();
+    const form = $('#addPhoneForm');
+    const idInput = $('#phoneId');
+    const feedList = $('#feeds');
+
+    function setTarget(id) {
+      for (const [phoneId, feed] of feeds) {
+        const selected = phoneId === id;
+        feed.target.setAttribute('aria-pressed', String(selected));
+        feed.target.textContent = selected ? 'Target' : 'Make Target';
+        feed.target.setAttribute('aria-label', `${selected ? 'Target' : 'Make Target'} phone ${phoneId}`);
+      }
+    }
+
+    function addFeed(id) {
+      if (!id || feeds.has(id)) return;
+      $('#empty').hidden = true;
+      const card = document.createElement('article');
+      card.className = 'feed';
+      card.dataset.phoneId = id;
+      const header = document.createElement('header');
+      const title = document.createElement('h2');
+      title.textContent = id;
+      const target = document.createElement('button');
+      target.type = 'button';
+      target.dataset.phoneId = id;
+      target.textContent = 'Make Target';
+      target.setAttribute('aria-label', `Make Target phone ${id}`);
+      target.addEventListener('click', () => setTarget(id));
+      header.append(title, target);
+      const status = document.createElement('p');
+      status.className = 'status';
+      status.setAttribute('role', 'status');
+      status.textContent = 'Connecting to phone…';
+      const video = document.createElement('video');
+      video.autoplay = true;
+      video.playsInline = true;
+      video.muted = true;
+      const obsLabel = document.createElement('p');
+      obsLabel.className = 'obs-url';
+      obsLabel.textContent = `OBS Browser Source: ${location.origin}/obs?id=${encodeURIComponent(id)}`;
+      card.append(header, status, video, obsLabel);
+      feedList.append(card);
+      feeds.set(id, { card, status, target, video, socket: null, peer: null });
+      if (feeds.size === 1) setTarget(id);
+      connect(id, feeds.get(id));
+    }
+
+    function connect(id, feed) {
+      const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const socket = new WebSocket(`${protocol}//${location.host}/?role=studio&id=${encodeURIComponent(id)}`);
+      feed.socket = socket;
+      socket.addEventListener('open', () => { feed.status.textContent = 'Waiting for phone…'; });
+      socket.addEventListener('close', () => {
+        feed.status.textContent = 'Offline';
+        feed.video.srcObject = null;
+        feed.peer?.close();
+        feed.peer = null;
+      });
+      feed.video.addEventListener('playing', () => { feed.status.textContent = 'Connected · receiving video'; });
+      feed.video.addEventListener('waiting', () => {
+        if (feed.video.srcObject) feed.status.textContent = 'Connected · waiting for video';
+      });
+      socket.addEventListener('message', async event => {
+        const message = JSON.parse(event.data);
+        if (message.type === 'phone-state') {
+          feed.status.textContent = message.state === 'connected' ? 'Connected · waiting for video' : 'Offline';
+          if (message.state === 'offline') {
+            feed.video.srcObject = null;
+            feed.peer?.close();
+            feed.peer = null;
+          }
+          return;
+        }
+        if (message.type === 'offer') {
+          feed.peer?.close();
+          const peer = new RTCPeerConnection({ iceServers: [] });
+          feed.peer = peer;
+          peer.addEventListener('track', event => {
+            feed.video.srcObject = event.streams[0];
+            feed.status.textContent = 'Connected · waiting for video';
+          });
+          peer.addEventListener('icecandidate', event => {
+            if (event.candidate) socket.send(JSON.stringify({ type: 'ice', candidate: event.candidate, viewer: 'studio' }));
+          });
+          await peer.setRemoteDescription(message);
+          const answer = await peer.createAnswer();
+          await peer.setLocalDescription(answer);
+          socket.send(JSON.stringify({ type: 'answer', sdp: answer.sdp, viewer: 'studio' }));
+        }
+        if (message.type === 'ice' && feed.peer) await feed.peer.addIceCandidate(message.candidate);
+      });
+    }
+
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      const id = idInput.value.trim();
+      if (!id || feeds.has(id)) return;
+      addFeed(id);
+      idInput.value = '';
+    });
+  </script>
+</body>
+</html>

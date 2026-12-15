@@ -27,6 +27,88 @@ after(async () => {
   server?.kill();
 });
 
+test('Studio keeps two independent feeds playing while the Target phone changes', async () => {
+  const ids = [`multi-a-${Date.now()}`, `multi-b-${Date.now()}`];
+  const colors = ['#ff0000', '#0000ff'];
+  const studio = await browser.newPage();
+  const phones = [];
+  const receivers = [];
+  try {
+    await studio.goto(base);
+    for (const id of ids) {
+      await studio.locator('#phoneId').fill(id);
+      await studio.locator('#addFeed').click();
+      const phone = await browser.newPage();
+      phones.push(phone);
+      await phone.goto(base);
+      await phone.evaluate(async ({ id, color }) => {
+        const socket = new WebSocket(`${location.origin.replace('http', 'ws')}/?role=phone&id=${id}`);
+        const peers = new Map();
+        const canvas = document.createElement('canvas');
+        canvas.width = 160;
+        canvas.height = 90;
+        const context = canvas.getContext('2d');
+        let frame = 0;
+        window.frameTimer = setInterval(() => {
+          context.fillStyle = color;
+          context.fillRect(0, 0, canvas.width, canvas.height);
+          frame++;
+        }, 50);
+        const track = canvas.captureStream(20).getVideoTracks()[0];
+        socket.onmessage = async ({ data }) => {
+          const message = JSON.parse(data);
+          if (message.type === 'viewer-ready') {
+            const peer = new RTCPeerConnection({ iceServers: [] });
+            peers.set(message.viewer, peer);
+            peer.addTrack(track, new MediaStream([track]));
+            peer.onicecandidate = ({ candidate }) => candidate && socket.send(JSON.stringify({ type: 'ice', viewer: message.viewer, candidate }));
+            const offer = await peer.createOffer();
+            await peer.setLocalDescription(offer);
+            socket.send(JSON.stringify({ type: 'offer', viewer: message.viewer, sdp: offer.sdp }));
+          } else if (message.type === 'answer') {
+            await peers.get(message.viewer)?.setRemoteDescription(message);
+          } else if (message.type === 'ice') {
+            await peers.get(message.viewer)?.addIceCandidate(message.candidate);
+          }
+        };
+        window.testMedia = { socket, peers, track };
+        await new Promise((resolve, reject) => {
+          socket.onopen = resolve;
+          socket.onerror = reject;
+        });
+      }, { id, color: colors[ids.indexOf(id)] });
+      const obs = await browser.newPage();
+      receivers.push(obs);
+      await obs.goto(`${base}/obs?id=${id}`);
+    }
+
+    await Promise.all(ids.map(id => studio.locator(`[data-phone-id="${id}"] video`).waitFor({ state: 'attached' })));
+    const videos = [...ids.map(id => studio), ...receivers];
+    await Promise.all(videos.map((page, index) => page.waitForFunction(({ id, studioPage }) => {
+      const video = document.querySelector(studioPage ? `[data-phone-id="${id}"] video` : 'video');
+      return video.videoWidth === 160 && video.videoHeight === 90 && video.currentTime > 0.5;
+    }, { id: ids[index % 2], studioPage: index < 2 }, { timeout: 15000 })));
+    const before = await Promise.all(ids.map(id => studio.locator(`[data-phone-id="${id}"] video`).evaluate(video => video.currentTime)));
+    await studio.locator(`[data-phone-id="${ids[1]}"] button`).click();
+    assert.equal(await studio.locator('[aria-pressed="true"]').getAttribute('data-phone-id'), ids[1]);
+    await Promise.all(ids.map((id, index) => studio.waitForFunction(({ id, start }) => document.querySelector(`[data-phone-id="${id}"] video`).currentTime > start + 0.5, { id, start: before[index] }, { timeout: 10000 })));
+    const pixelSamples = await Promise.all(videos.map((page, index) => page.locator(index < 2 ? `[data-phone-id="${ids[index]}"] video` : 'video').evaluate(video => {
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 1;
+      const context = canvas.getContext('2d');
+      context.drawImage(video, 0, 0, 1, 1);
+      return [...context.getImageData(0, 0, 1, 1).data];
+    })));
+    assert.ok(pixelSamples[0][0] > pixelSamples[0][2], 'phone A should map to its red Studio feed');
+    assert.ok(pixelSamples[1][2] > pixelSamples[1][0], 'phone B should map to its blue Studio feed');
+    assert.ok(pixelSamples[2][0] > pixelSamples[2][2], 'phone A should map to its red OBS feed');
+    assert.ok(pixelSamples[3][2] > pixelSamples[3][0], 'phone B should map to its blue OBS feed');
+  } finally {
+    await Promise.all(phones.map(phone => phone.evaluate(() => { clearInterval(window.frameTimer); window.testMedia?.track.stop(); window.testMedia?.socket.close(); for (const peer of window.testMedia?.peers.values() ?? []) peer.close(); }).catch(() => {})));
+    await Promise.all([studio, ...phones, ...receivers].map(page => page.close()));
+  }
+});
+
 test('synthetic browser video reaches Studio and OBS over WebRTC', async () => {
   const id = `media-${Date.now()}`;
   const studio = await browser.newPage();
@@ -35,7 +117,7 @@ test('synthetic browser video reaches Studio and OBS over WebRTC', async () => {
   try {
     await studio.goto(base);
     await studio.locator('#phoneId').fill(id);
-    await studio.locator('#connect').click();
+    await studio.locator('#addFeed').click();
     await obs.goto(`${base}/obs?id=${id}`);
     await phone.goto(base);
 
@@ -76,8 +158,8 @@ test('synthetic browser video reaches Studio and OBS over WebRTC', async () => {
       });
     }, { id });
 
-    await studio.getByText('Connected · waiting for video').waitFor({ timeout: 5000 });
-    assert.notEqual(await studio.locator('#status').textContent(), 'Connected · receiving video');
+    await studio.waitForFunction(id => document.querySelector(`[data-phone-id="${id}"] .status`)?.textContent === 'Connected · waiting for video', id, { timeout: 5000 });
+    assert.notEqual(await studio.locator(`[data-phone-id="${id}"] .status`).textContent(), 'Connected · receiving video');
     await phone.evaluate(() => { window.testMedia.track.enabled = true; });
 
     for (const page of [studio, obs]) {

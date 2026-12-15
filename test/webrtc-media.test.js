@@ -52,6 +52,7 @@ test('synthetic browser video reaches Studio and OBS over WebRTC', async () => {
         context.fillRect(0, 0, canvas.width, canvas.height);
       }, 50);
       const track = canvas.captureStream(20).getVideoTracks()[0];
+      track.enabled = false;
       socket.onmessage = async ({ data }) => {
         const message = JSON.parse(data);
         if (message.type === 'viewer-ready') {
@@ -74,6 +75,10 @@ test('synthetic browser video reaches Studio and OBS over WebRTC', async () => {
         socket.onerror = reject;
       });
     }, { id });
+
+    await studio.getByText('Connected · waiting for video').waitFor({ timeout: 5000 });
+    assert.notEqual(await studio.locator('#status').textContent(), 'Connected · receiving video');
+    await phone.evaluate(() => { window.testMedia.track.enabled = true; });
 
     for (const page of [studio, obs]) {
       await page.waitForFunction(() => {

@@ -6,8 +6,10 @@ const $=s=>document.querySelector(s), idInput=$('#phoneId'), video=$('#feed'), s
 $('#obsUrl').textContent=`${location.origin}/obs?id=${encodeURIComponent(idInput.value)}`;
 idInput.oninput=()=>$('#obsUrl').textContent=`${location.origin}/obs?id=${encodeURIComponent(idInput.value)}`;
 $('#connect').onclick=()=>connect(idInput.value.trim());
+video.onplaying=()=>{status.textContent='Connected · receiving video'};
+video.onwaiting=()=>{if(video.srcObject)status.textContent='Connected · waiting for video'};
 function connect(id){if(!id)return;const ws=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/?role=studio&id=${encodeURIComponent(id)}`);let pc;
 ws.onopen=()=>{status.textContent='Waiting for phone…';status.className='state'};
-ws.onmessage=async e=>{const m=JSON.parse(e.data);if(m.type==='phone-state'){status.textContent=m.state==='connected'?'Connected':'Offline';if(m.state==='offline'){video.srcObject=null;pc?.close();pc=null}return}if(m.type==='offer'){pc=new RTCPeerConnection({iceServers:[]});pc.ontrack=e=>{video.srcObject=e.streams[0];status.textContent='Connected · receiving video'};pc.onicecandidate=e=>e.candidate&&ws.send(JSON.stringify({type:'ice',candidate:e.candidate,viewer:'studio'}));await pc.setRemoteDescription(m);const answer=await pc.createAnswer();await pc.setLocalDescription(answer);ws.send(JSON.stringify({type:'answer',sdp:answer.sdp,viewer:'studio'}))}if(m.type==='ice'&&pc)await pc.addIceCandidate(m.candidate)};
+ws.onmessage=async e=>{const m=JSON.parse(e.data);if(m.type==='phone-state'){status.textContent=m.state==='connected'?'Connected · waiting for video':'Offline';if(m.state==='offline'){video.srcObject=null;pc?.close();pc=null}return}if(m.type==='offer'){pc?.close();pc=new RTCPeerConnection({iceServers:[]});pc.ontrack=e=>{video.srcObject=e.streams[0];status.textContent='Connected · waiting for video'};pc.onicecandidate=e=>e.candidate&&ws.send(JSON.stringify({type:'ice',candidate:e.candidate,viewer:'studio'}));await pc.setRemoteDescription(m);const answer=await pc.createAnswer();await pc.setLocalDescription(answer);ws.send(JSON.stringify({type:'answer',sdp:answer.sdp,viewer:'studio'}))}if(m.type==='ice'&&pc)await pc.addIceCandidate(m.candidate)};
 }
 </script></body></html>

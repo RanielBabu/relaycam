@@ -113,7 +113,11 @@ class MainActivity : Activity() {
     private fun handleSignal(message: JSONObject) {
         val type = message.optString("type")
         val viewer = message.optString("viewer")
-        if (type == "viewer-ready" && viewer in listOf("studio", "obs")) createOffer(viewer)
+        if (type == "viewer-ready" && viewer in listOf("studio", "obs")) {
+            peers.remove(viewer)?.close()
+            createOffer(viewer)
+            return
+        }
         val peer = peers[viewer] ?: return
         when (type) {
             "answer" -> peer.setRemoteDescription(sdpObserver, SessionDescription(SessionDescription.Type.ANSWER, message.getString("sdp")))

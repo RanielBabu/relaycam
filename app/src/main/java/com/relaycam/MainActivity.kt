@@ -24,6 +24,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import org.json.JSONArray
 import org.json.JSONObject
 import org.webrtc.DefaultVideoDecoderFactory
 import org.webrtc.DefaultVideoEncoderFactory
@@ -32,6 +33,8 @@ import org.webrtc.IceCandidate
 import org.webrtc.MediaStream
 import org.webrtc.PeerConnection
 import org.webrtc.PeerConnectionFactory
+import org.webrtc.RtpParameters
+import org.webrtc.RtpSender
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
 import org.webrtc.SurfaceViewRenderer
@@ -39,6 +42,9 @@ import org.webrtc.SurfaceTextureHelper
 import org.webrtc.VideoSource
 import org.webrtc.VideoTrack
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.absoluteValue
+import kotlin.math.roundToInt
 
 class MainActivity : Activity() {
     private val http = OkHttpClient()
@@ -54,6 +60,7 @@ class MainActivity : Activity() {
     private var factory: PeerConnectionFactory? = null
     private var capturer: NativeCameraCapturer? = null
     private var selectedCamera: String? = null
+    private var activeProfileId: String? = null
     private var videoSource: VideoSource? = null
     private var videoTrack: VideoTrack? = null
     private var egl: EglBase? = null
@@ -185,8 +192,10 @@ class MainActivity : Activity() {
             return
         }
         when (control) {
-            "profile" -> if (value is String) activeCapturer.applyProfile(value, result)
-                else result(NativeCameraCapturer.Result("failed", reason = "Profile ID must be a string"))
+            "profile" -> if (value is String) activeCapturer.applyProfile(value) { captureResult ->
+                if (captureResult.status != "applied") result(captureResult)
+                else applyVideoProfile(value, result)
+            } else result(NativeCameraCapturer.Result("failed", reason = "Profile ID must be a string"))
             "camera" -> if (value is String) activeCapturer.selectCamera(value) { selected ->
                 if (selected.status == "applied") {
                     selectedCamera = value
@@ -265,6 +274,101 @@ class MainActivity : Activity() {
         socket?.send(metadata.toString())
     }
 
+    private data class EncodedProfile(val viewer: String, val width: Int, val height: Int, val fps: Double?)
+
+    private fun applyVideoProfile(profileId: String, callback: (NativeCameraCapturer.Result) -> Unit) {
+        val match = Regex("^(\\d+)x(\\d+)@(\\d+)$").matchEntire(profileId)
+            ?: return callback(NativeCameraCapturer.Result("failed", reason = "Invalid profile ID"))
+        val width = match.groupValues[1].toInt()
+        val height = match.groupValues[2].toInt()
+        val fps = match.groupValues[3].toInt()
+        val activePeers = peers.entries.toList()
+        if (activePeers.isEmpty()) {
+            activeProfileId = profileId
+            callback(NativeCameraCapturer.Result("accepted", JSONObject().put("capture", profileId).put("encoded", JSONObject.NULL), false))
+            return
+        }
+
+        val configured = activePeers.all { (_, peer) ->
+            val sender = peer.senders.firstOrNull { it.track()?.kind() == "video" } ?: return@all false
+            configureVideoSender(sender, width, height, fps)
+        }
+        if (!configured) {
+            callback(NativeCameraCapturer.Result("failed", reason = "WebRTC encoder rejected the selected stream profile"))
+            return
+        }
+        activeProfileId = profileId
+
+        val startedAt = System.currentTimeMillis()
+        val completed = AtomicBoolean(false)
+        val verify = object : Runnable {
+            override fun run() {
+                val outputs = mutableListOf<EncodedProfile>()
+                val remaining = java.util.concurrent.atomic.AtomicInteger(activePeers.size)
+                activePeers.forEach { (viewer, peer) ->
+                    peer.getStats { report ->
+                        val stat = report.statsMap.values.firstOrNull {
+                            it.type == "outbound-rtp" && it.members["kind"] == "video"
+                        }
+                        val members = stat?.members
+                        val outWidth = (members?.get("frameWidth") as? Number)?.toInt()
+                        val outHeight = (members?.get("frameHeight") as? Number)?.toInt()
+                        val outFps = (members?.get("framesPerSecond") as? Number)?.toDouble()
+                        if (outWidth != null && outHeight != null) synchronized(outputs) {
+                            outputs.add(EncodedProfile(viewer, outWidth, outHeight, outFps))
+                        }
+                        if (remaining.decrementAndGet() == 0) {
+                            val result = synchronized(outputs) { outputs.toList() }
+                            val timedOut = System.currentTimeMillis() - startedAt >= 5_000
+                            val capture = capturer?.videoMetadata()?.optJSONObject("capture")
+                            val captureFps = capture?.takeUnless { it.isNull("fps") }?.optDouble("fps")
+                            val captureMatches = captureFps?.let { (it.roundToInt() - fps).absoluteValue <= 1 } == true
+                            val measurementsComplete = captureFps?.isFinite() == true && result.size == activePeers.size &&
+                                result.all { it.fps?.isFinite() == true }
+                            val encodedMatches = result.size == activePeers.size && result.all { output ->
+                                    val dimensionsMatch = (output.width == width && output.height == height) ||
+                                        (output.width == height && output.height == width)
+                                    val fpsMatch = output.fps?.let { (it.roundToInt() - fps).absoluteValue <= 1 } == true
+                                    dimensionsMatch && fpsMatch
+                                }
+                            if (measurementsComplete && (timedOut || (captureMatches && encodedMatches))) {
+                                if (completed.compareAndSet(false, true)) {
+                                    val encoded = JSONArray().apply { result.forEach { output ->
+                                        put(JSONObject().put("viewer", output.viewer).put("width", output.width)
+                                            .put("height", output.height).put("fps", output.fps ?: JSONObject.NULL))
+                                    } }
+                                    val applied = JSONObject().put("capture", profileId)
+                                        .put("captureMeasured", capture ?: JSONObject.NULL).put("encoded", encoded)
+                                    val exact = captureMatches && encodedMatches
+                                    callback(NativeCameraCapturer.Result(if (exact) "applied" else "adjusted", applied, true))
+                                }
+                            } else if (timedOut && completed.compareAndSet(false, true)) {
+                                val encoded = JSONArray().apply { result.forEach { output ->
+                                    put(JSONObject().put("viewer", output.viewer).put("width", output.width)
+                                        .put("height", output.height).put("fps", output.fps ?: JSONObject.NULL))
+                                } }
+                                callback(NativeCameraCapturer.Result("accepted", JSONObject().put("capture", profileId)
+                                    .put("captureMeasured", capture ?: JSONObject.NULL).put("encoded", encoded), false))
+                            } else if (!completed.get()) retryHandler.postDelayed(this, 500)
+                        }
+                    }
+                }
+            }
+        }
+        retryHandler.postDelayed(verify, 1_000)
+    }
+
+    private fun configureVideoSender(sender: RtpSender, width: Int, height: Int, fps: Int): Boolean {
+        val parameters = sender.parameters
+        val encoding = parameters.encodings.firstOrNull() ?: return false
+        val targetBitrate = (width.toLong() * height * fps / 18L).toInt().coerceIn(500_000, 8_000_000)
+        encoding.maxBitrateBps = targetBitrate
+        encoding.maxFramerate = fps
+        encoding.scaleResolutionDownBy = 1.0
+        parameters.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION
+        return sender.setParameters(parameters)
+    }
+
     private fun createOffer(viewer: String) {
         if (peers.containsKey(viewer)) return
         val iceServers = listOf(PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer())
@@ -286,7 +390,14 @@ class MainActivity : Activity() {
         }
         val peer = factory!!.createPeerConnection(iceServers, observer) ?: return
         peers[viewer] = peer
-        videoTrack?.let { peer.addTrack(it, listOf("relaycam")) }
+        videoTrack?.let {
+            val sender = peer.addTrack(it, listOf("relaycam"))
+            activeProfileId?.let { profile ->
+                Regex("^(\\d+)x(\\d+)@(\\d+)$").matchEntire(profile)?.let { match ->
+                    configureVideoSender(sender, match.groupValues[1].toInt(), match.groupValues[2].toInt(), match.groupValues[3].toInt())
+                }
+            }
+        }
         peer.createOffer(object : SdpObserver by sdpObserver {
             override fun onCreateSuccess(description: SessionDescription) {
                 peer.setLocalDescription(sdpObserver, description)

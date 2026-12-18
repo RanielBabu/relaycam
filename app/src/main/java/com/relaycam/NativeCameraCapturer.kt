@@ -14,6 +14,7 @@ import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
 import android.util.Range
 import android.util.Size
 import android.view.Surface
@@ -52,13 +53,26 @@ class NativeCameraCapturer(private val context: Context) : VideoCapturer {
     private var focusRegion: MeteringPoint? = null
     private var captureStarted = false
     private val stopping = AtomicBoolean(false)
+    private val captureFrameTimestamps = ArrayDeque<Long>()
+    private val captureFrameLock = Any()
+    private var lastCaptureObservedAtNanos = 0L
 
     private data class MeteringPoint(val x: Float, val y: Float)
 
     override fun initialize(surfaceTextureHelper: SurfaceTextureHelper, context: Context, capturerObserver: CapturerObserver) {
         textureHelper = surfaceTextureHelper
         observer = capturerObserver
-        surfaceTextureHelper.startListening { frame: VideoFrame -> capturerObserver.onFrameCaptured(frame) }
+        surfaceTextureHelper.startListening { frame: VideoFrame ->
+            synchronized(captureFrameLock) {
+                val timestamp = frame.timestampNs
+                if (captureFrameTimestamps.isNotEmpty() && timestamp <= captureFrameTimestamps.last()) captureFrameTimestamps.clear()
+                captureFrameTimestamps.addLast(timestamp)
+                lastCaptureObservedAtNanos = SystemClock.elapsedRealtimeNanos()
+                val cutoff = timestamp - 3_000_000_000L
+                while (captureFrameTimestamps.size > 2 && captureFrameTimestamps.first() < cutoff) captureFrameTimestamps.removeFirst()
+            }
+            capturerObserver.onFrameCaptured(frame)
+        }
     }
 
     override fun startCapture(width: Int, height: Int, framerate: Int) {
@@ -86,6 +100,7 @@ class NativeCameraCapturer(private val context: Context) : VideoCapturer {
         handler?.post {
             val activeCamera = camera ?: return@post
             session?.close(); session = null
+            surface?.release(); surface = null
             createPreviewSession(activeCamera, null)
         }
     }
@@ -97,33 +112,63 @@ class NativeCameraCapturer(private val context: Context) : VideoCapturer {
             ?: return callback(Result("failed", reason = "Profile is not supported by this camera"))
         val targetWidth = profile.getInt("width"); val targetHeight = profile.getInt("height"); val targetFps = profile.getInt("fps")
         val activeCamera = camera ?: return callback(Result("failed", reason = "Camera is not running"))
+        val previousWidth = width; val previousHeight = height; val previousFps = fps
+        synchronized(captureFrameLock) {
+            captureFrameTimestamps.clear()
+            lastCaptureObservedAtNanos = 0L
+        }
         width = targetWidth; height = targetHeight; fps = targetFps
         textureHelper?.setTextureSize(targetWidth, targetHeight)
         val currentHandler = handler ?: return callback(Result("failed", reason = "Camera is not running"))
         currentHandler.post {
             session?.close(); session = null
-            createPreviewSession(activeCamera) { callback(Result("applied", id, true)) }
+            surface?.release(); surface = null
+            createPreviewSession(activeCamera) { configured ->
+                if (configured) callback(Result("applied", id, true))
+                else {
+                    width = previousWidth; height = previousHeight; fps = previousFps
+                    textureHelper?.setTextureSize(previousWidth, previousHeight)
+                    createPreviewSession(activeCamera) {
+                        callback(Result("failed", reason = "Camera could not configure profile $id"))
+                    }
+                }
+            }
         }
     }
 
     private fun supportedProfiles(id: String): List<JSONObject> {
         val c = cameraManager.getCameraCharacteristics(id)
-        val sizes = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)?.getOutputSizes(SurfaceTexture::class.java) ?: return emptyList()
-        val rates = (c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: emptyArray()).flatMap { listOf(it.lower, it.upper) }.distinct()
-        return sizes.filter { it.width <= 1920 && it.height <= 1080 }.flatMap { size -> rates.map { fps ->
+        val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return emptyList()
+        val sizes = map.getOutputSizes(SurfaceTexture::class.java) ?: return emptyList()
+        val rates = (c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: emptyArray()).map { it.upper }.distinct()
+        return sizes.filter { it.width <= 1920 && it.height <= 1080 }.flatMap { size ->
+            val minFrameDuration = runCatching { map.getOutputMinFrameDuration(SurfaceTexture::class.java, size) }.getOrDefault(0L)
+            val maxOutputFps = if (minFrameDuration > 0L) (1_000_000_000L / minFrameDuration).toInt() else Int.MAX_VALUE
+            rates.filter { it <= maxOutputFps }.map { fps ->
             JSONObject().put("id", "${size.width}x${size.height}@$fps").put("width", size.width).put("height", size.height).put("fps", fps)
-        } }.distinctBy { it.getString("id") }
+            }
+        }.distinctBy { it.getString("id") }
     }
 
     fun videoMetadata(): JSONObject {
-        val profile = JSONObject().put("width", width).put("height", height).put("fps", fps)
+        val measuredFps = synchronized(captureFrameLock) {
+            val sampleIsFresh = lastCaptureObservedAtNanos > 0L &&
+                SystemClock.elapsedRealtimeNanos() - lastCaptureObservedAtNanos <= 2_000_000_000L
+            if (!sampleIsFresh || captureFrameTimestamps.size < 2) null else {
+                val elapsed = captureFrameTimestamps.last() - captureFrameTimestamps.first()
+                if (elapsed <= 0L) null else (captureFrameTimestamps.size - 1) * 1_000_000_000.0 / elapsed
+            }
+        }
+        val profile = JSONObject().put("width", width).put("height", height)
+            .put("fps", measuredFps ?: JSONObject.NULL).put("requestedFps", fps)
         return JSONObject().put("capture", profile)
     }
 
-    private fun openCamera(id: String, onReady: (() -> Unit)? = null) {
-        val currentHandler = handler ?: return
+    private fun openCamera(id: String, onReady: ((Boolean) -> Unit)? = null) {
+        val currentHandler = handler ?: run { onReady?.invoke(false); return }
         if (context.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             observer?.onCapturerStarted(false)
+            onReady?.invoke(false)
             return
         }
         try {
@@ -142,17 +187,17 @@ class NativeCameraCapturer(private val context: Context) : VideoCapturer {
                     device.close()
                     if (camera === device) camera = null
                     observer?.onCapturerStarted(false)
-                    onReady?.invoke()
+                    onReady?.invoke(false)
                 }
             }, currentHandler)
         } catch (error: Exception) {
             observer?.onCapturerStarted(false)
-            onReady?.invoke()
+            onReady?.invoke(false)
         }
     }
 
-    private fun createPreviewSession(device: CameraDevice, onReady: (() -> Unit)?) {
-        val helper = textureHelper ?: return
+    private fun createPreviewSession(device: CameraDevice, onReady: ((Boolean) -> Unit)?) {
+        val helper = textureHelper ?: run { onReady?.invoke(false); return }
         try {
             val characteristics = cameraManager.getCameraCharacteristics(device.id)
             val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
@@ -188,28 +233,28 @@ class NativeCameraCapturer(private val context: Context) : VideoCapturer {
                                 captureStarted = true
                                 observer?.onCapturerStarted(true)
                             }
-                            onReady?.invoke()
+                            onReady?.invoke(result != null)
                         }
                     } catch (error: Exception) {
                         if (!captureStarted) observer?.onCapturerStarted(false)
-                        onReady?.invoke()
+                        onReady?.invoke(false)
                     }
                 }
                 override fun onConfigureFailed(captureSession: CameraCaptureSession) {
                     captureSession.close()
                     if (!captureStarted) observer?.onCapturerStarted(false)
-                    onReady?.invoke()
+                    onReady?.invoke(false)
                 }
             }, handler)
         } catch (error: Exception) {
             if (!captureStarted) observer?.onCapturerStarted(false)
-            onReady?.invoke()
+            onReady?.invoke(false)
         }
     }
 
-    private fun fpsRange(ranges: Array<Range<Int>>?): Range<Int>? = ranges?.minByOrNull { range ->
-        abs(range.lower - fps) + abs(range.upper - fps)
-    }
+    private fun fpsRange(ranges: Array<Range<Int>>?): Range<Int>? = ranges
+        ?.filter { it.upper == fps }
+        ?.minByOrNull { it.upper - it.lower }
 
     private fun updateRepeating(onResult: ((TotalCaptureResult?) -> Unit)? = null) {
         val captureSession = session ?: return onResult?.invoke(null) ?: Unit
@@ -281,8 +326,8 @@ class NativeCameraCapturer(private val context: Context) : VideoCapturer {
             val nextCamera = camera
             nextSession?.close(); nextCamera?.close(); surface?.release()
             session = null; camera = null; surface = null; requestBuilder = null
-            openCamera(id) {
-                callback(if (cameraId == id && session != null) Result("applied", id, true) else Result("failed", reason = "Camera could not be opened"))
+            openCamera(id) { configured ->
+                callback(if (configured && cameraId == id && session != null) Result("applied", id, true) else Result("failed", reason = "Camera could not be opened"))
             }
         }
     }

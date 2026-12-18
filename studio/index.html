@@ -201,7 +201,7 @@
       controls.append(capability, cameraSelect, profileSelect, metrics, zoom, focusActions, manualFocus, exposureActions, isoLabel, shutterLabel, whiteBalanceActions, temperatureLabel, unavailable, result);
       card.append(header, status, preview, quality, focusToggle, obsLabel, source, provision, controls);
       feedList.append(card);
-      const feed = { card, status, target, video, quality, peaking, focusWarning, focusToggle, peakingEnabled: false, lastPeakingAt: 0, lastPeakingStartedAt: 0, lastPeakingVideoTime: -1, peakingSource: document.createElement('canvas'), statsTimer: null, previousStats: null, socket: null, peer: null, capability, cameraSelect, profileSelect, metrics, zoomRange, zoomValue, autofocus, focusLock, focusRange, focusValue, autoExposure, exposureState, isoRange, isoValue, shutterRange, shutterValue, autoWhiteBalance, whiteBalanceState, temperatureRange, temperatureValue, result, cameraCapabilities: [], selectedCamera: null, pending: new Map(), unavailable };
+      const feed = { card, status, target, video, quality, peaking, focusWarning, focusToggle, peakingEnabled: false, lastPeakingAt: 0, lastPeakingStartedAt: 0, lastPeakingVideoTime: -1, peakingSource: document.createElement('canvas'), statsTimer: null, previousStats: null, receivedFrameTimes: [], lastMetadataRequestAt: 0, socket: null, peer: null, capability, cameraSelect, profileSelect, metrics, zoomRange, zoomValue, autofocus, focusLock, focusRange, focusValue, autoExposure, exposureState, isoRange, isoValue, shutterRange, shutterValue, autoWhiteBalance, whiteBalanceState, temperatureRange, temperatureValue, result, cameraCapabilities: [], selectedCamera: null, pending: new Map(), unavailable };
       feeds.set(id, feed);
       focusToggle.addEventListener('click', () => {
         feed.peakingEnabled = !feed.peakingEnabled;
@@ -420,25 +420,42 @@
           feed.pending.delete(message.commandId);
           if (!pending) return;
           const formatApplied = value => value !== null && typeof value === 'object' ? JSON.stringify(value) : value;
+          const formatProfileApplied = value => {
+            if (!value || typeof value !== 'object') return formatApplied(value);
+            const describe = profile => profile?.width && profile?.height
+              ? `${profile.width}×${profile.height} @ ${profile.fps == null ? '—' : Math.round(profile.fps * 10) / 10} fps`
+              : 'unconfirmed';
+            const capture = value.captureMeasured ? `capture ${describe(value.captureMeasured)}` : `capture ${value.capture ?? 'unconfirmed'}`;
+            const encoded = Array.isArray(value.encoded)
+              ? value.encoded.map(output => `encoded${output.viewer ? ` for ${output.viewer}` : ''} ${describe(output)}`).join('; ')
+              : value.encoded ? `encoded ${describe(value.encoded)}` : 'encoded unconfirmed';
+            return `requested ${value.capture ?? 'profile'}; ${capture}; ${encoded}`;
+          };
           if (message.status === 'failed') {
             feed.result.textContent = `${message.control} failed: ${message.reason}`;
             if (message.control === 'camera' && feed.selectedCamera) feed.cameraSelect.value = feed.selectedCamera;
             if (message.control === 'profile' && feed.activeProfile) feed.profileSelect.value = feed.activeProfile;
           } else {
-            const adjusted = message.status === 'adjusted' || pending.value !== undefined && message.applied !== undefined && (
+            const appliedValue = pending.control === 'profile' && message.applied && typeof message.applied === 'object'
+              ? message.applied.capture
+              : message.applied;
+            const adjusted = message.status === 'adjusted' || pending.value !== undefined && appliedValue !== undefined && (
               ['camera', 'profile'].includes(pending.control)
-                ? message.applied !== pending.value
+                ? appliedValue !== pending.value
                 : pending.control === 'manual-exposure' && typeof message.applied === 'object'
                   ? message.applied.iso !== pending.value?.iso || message.applied.exposureTimeNs !== pending.value?.exposureTimeNs
                   : ['zoom', 'manual-focus'].includes(pending.control) && Number(message.applied) !== Number(pending.value)
             );
             feed.result.textContent = message.confirmed
-              ? `${message.control} ${adjusted ? `adjusted · applied ${typeof message.applied === 'object' ? JSON.stringify(message.applied) : message.applied}` : `applied · ${message.applied === undefined ? 'confirmed' : typeof message.applied === 'object' ? JSON.stringify(message.applied) : message.applied}`}`
-              : `${message.control} accepted · applied value unconfirmed${message.applied !== undefined ? ` · reported ${formatApplied(message.applied)}` : ''}`;
+              ? `${message.control} ${adjusted ? 'adjusted' : 'applied'} · ${message.applied === undefined ? 'confirmed' : message.control === 'profile' ? formatProfileApplied(message.applied) : formatApplied(message.applied)}`
+              : `${message.control} accepted · applied value unconfirmed${message.applied !== undefined ? ` · reported ${message.control === 'profile' ? formatProfileApplied(message.applied) : formatApplied(message.applied)}` : ''}`;
             if (message.control === 'camera') feed.selectedCamera = message.applied;
             if (message.control === 'profile' && message.applied) {
-              feed.activeProfile = message.applied;
-              feed.profileSelect.value = message.applied;
+              const appliedProfile = typeof message.applied === 'string' ? message.applied : message.applied.capture;
+              if (appliedProfile) {
+                feed.activeProfile = appliedProfile;
+                feed.profileSelect.value = appliedProfile;
+              }
             }
             if (message.control === 'zoom' && message.applied !== undefined) {
               feed.zoomRange.value = message.applied;
@@ -492,12 +509,18 @@
             feed.status.textContent = 'Reconnecting · waiting for fresh video';
             const reportReceived = () => {
               const received = { width: feed.video.videoWidth, height: feed.video.videoHeight, fps: null };
-              feed.receivedMetadata = received;
-              feed.socket?.send(JSON.stringify({ type: 'video-metadata-request' }));
-              const prior = feed.lastFrameAt;
               const now = performance.now();
-              if (prior) received.fps = Math.round(1000 / (now - prior));
-              feed.lastFrameAt = now;
+              feed.receivedFrameTimes.push(now);
+              feed.receivedFrameTimes = feed.receivedFrameTimes.filter(time => time >= now - 2000);
+              if (feed.receivedFrameTimes.length > 1) {
+                const first = feed.receivedFrameTimes[0];
+                received.fps = Math.round((feed.receivedFrameTimes.length - 1) * 1000 / (now - first));
+              }
+              feed.receivedMetadata = received;
+              if (now - feed.lastMetadataRequestAt >= 1000) {
+                feed.lastMetadataRequestAt = now;
+                feed.socket?.send(JSON.stringify({ type: 'video-metadata-request' }));
+              }
               feed.metrics.textContent = `Capture: awaiting phone · Encoded: awaiting phone · Received: ${received.width}×${received.height} @ ${received.fps ?? '—'} fps`;
               if (feed.video.requestVideoFrameCallback) feed.video.requestVideoFrameCallback(reportReceived);
             };

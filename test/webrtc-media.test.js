@@ -295,6 +295,7 @@ test('Studio exposes only advertised stream profiles and reports profile command
   const studio = await browser.newPage();
   const phone = new WebSocket(`${base.replace('http', 'ws')}/?role=phone&id=${id}`);
   const received = [];
+  let profileRequests = 0;
   phone.on('message', raw => {
     const message = JSON.parse(raw.toString());
     received.push(message);
@@ -303,20 +304,32 @@ test('Studio exposes only advertised stream profiles and reports profile command
         id: 'back-0', facing: 'back', focalLengthsMm: [4.2], physicalLenses: [], physicalLensSelectionAvailable: false,
         autofocus: true, focusLock: true, manualFocus: true, minFocusDistanceDiopters: 8, tapToFocus: true,
         zoom: { available: true, min: 1, max: 4, type: 'sensor' },
-        profiles: [{ id: '1280x720@30', width: 1280, height: 720, fps: 30 }, { id: '640x480@24', width: 640, height: 480, fps: 24 }],
+        profiles: [
+          { id: '1280x720@30', width: 1280, height: 720, fps: 30 },
+          { id: '640x480@24', width: 640, height: 480, fps: 24 },
+          { id: '320x240@15', width: 320, height: 240, fps: 15 }
+        ],
         activeProfile: '1280x720@30'
       }]
     }));
-    if (message.type === 'camera-command' && message.control === 'profile') phone.send(JSON.stringify({
-      type: 'camera-result', commandId: message.commandId, control: 'profile', status: 'applied', applied: '640x480@24', confirmed: true
-    }));
+    if (message.type === 'camera-command' && message.control === 'profile') {
+      const adjusted = profileRequests++ > 0;
+      const selectedProfile = message.value;
+      const capture = selectedProfile === '640x480@24' ? { width: 640, height: 480, fps: 24 } : { width: 320, height: 240, fps: 15 };
+      const encoded = adjusted ? { width: 160, height: 120, fps: 8 } : { width: 640, height: 480, fps: 24 };
+      phone.send(JSON.stringify({
+        type: 'camera-result', commandId: message.commandId, control: 'profile', status: adjusted ? 'adjusted' : 'applied',
+        applied: { capture: selectedProfile, captureMeasured: capture, encoded }, confirmed: true
+      }));
+      phone.send(JSON.stringify({ type: 'video-metadata', capture, encoded }));
+    }
   });
   await once(phone, 'open');
   try {
     await studio.goto(base);
     await studio.locator('#phoneId').fill(id);
     await studio.locator('#addFeed').click();
-    await studio.waitForFunction(id => document.querySelector(`[data-phone-id="${id}"] .profile-select`)?.options.length === 2, id);
+    await studio.waitForFunction(id => document.querySelector(`[data-phone-id="${id}"] .profile-select`)?.options.length === 3, id);
     const card = studio.locator(`[data-phone-id="${id}"]`);
     assert.equal(await card.locator('.profile-select').isEnabled(), true);
     await card.locator('.profile-select').selectOption('640x480@24');
@@ -324,6 +337,16 @@ test('Studio exposes only advertised stream profiles and reports profile command
     assert.equal(received.some(message => message.type === 'camera-command' && message.control === 'profile' && message.value === '640x480@24'), true);
     await studio.waitForFunction(() => document.querySelector('.camera-result').textContent.length > 0 && !document.querySelector('.camera-result').textContent.startsWith('Applying'), null, { timeout: 3000 });
     assert.match(await card.locator('.camera-result').textContent(), /profile.*applied/);
+    assert.match(await card.locator('.camera-result').textContent(), /capture 640×480 @ 24 fps; encoded 640×480 @ 24 fps/);
+    assert.equal(await card.locator('.profile-select').inputValue(), '640x480@24');
+    await studio.waitForFunction(id => /Encoded: 640×480 @ 24 fps/.test(document.querySelector(`[data-phone-id="${id}"] .video-metadata`).textContent), id);
+
+    await card.locator('.profile-select').selectOption('320x240@15');
+    await new Promise(resolve => setTimeout(resolve, 250));
+    await studio.waitForFunction(() => /profile.*adjusted/.test(document.querySelector('.camera-result').textContent));
+    assert.match(await card.locator('.camera-result').textContent(), /encoded 160×120 @ 8 fps/);
+    assert.equal(await card.locator('.profile-select').inputValue(), '320x240@15');
+    await studio.waitForFunction(id => /Encoded: 160×120 @ 8 fps/.test(document.querySelector(`[data-phone-id="${id}"] .video-metadata`).textContent), id);
   } finally {
     await studio.close();
     phone.close();

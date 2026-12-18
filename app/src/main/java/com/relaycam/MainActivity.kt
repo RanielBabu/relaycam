@@ -152,6 +152,8 @@ class MainActivity : Activity() {
             return
         }
         when (control) {
+            "profile" -> if (value is String) activeCapturer.applyProfile(value, result)
+                else result(NativeCameraCapturer.Result("failed", reason = "Profile ID must be a string"))
             "camera" -> if (value is String) activeCapturer.selectCamera(value) { selected ->
                 if (selected.status == "applied") {
                     selectedCamera = value
@@ -170,6 +172,23 @@ class MainActivity : Activity() {
 
     private fun handleSignal(message: JSONObject) {
         val type = message.optString("type")
+        if (type == "video-metadata-request") {
+            val metadata = capturer?.videoMetadata() ?: return
+            val sender = peers["studio"] ?: peers.values.firstOrNull()
+            if (sender == null) sendVideoMetadata(metadata, JSONObject.NULL) else sender.getStats { report ->
+                val encoded = report.statsMap.values.firstOrNull { stat ->
+                    stat.type == "outbound-rtp" && stat.members["kind"] == "video"
+                }?.let { stat ->
+                    val members = stat.members
+                    val width = (members["frameWidth"] as? Number)?.toInt()
+                    val height = (members["frameHeight"] as? Number)?.toInt()
+                    if (width != null && height != null) JSONObject().put("width", width).put("height", height)
+                        .put("fps", (members["framesPerSecond"] as? Number)?.toDouble()) else JSONObject.NULL
+                } ?: JSONObject.NULL
+                sendVideoMetadata(metadata, encoded)
+            }
+            return
+        }
         if (type == "camera-capabilities-request") { sendCameraCapabilities(); return }
         if (type == "camera-command") { handleCameraCommand(message); return }
         val viewer = message.optString("viewer")
@@ -183,6 +202,11 @@ class MainActivity : Activity() {
             "answer" -> peer.setRemoteDescription(sdpObserver, SessionDescription(SessionDescription.Type.ANSWER, message.getString("sdp")))
             "ice" -> message.optJSONObject("candidate")?.let { peer.addIceCandidate(IceCandidate(it.getString("sdpMid"), it.getInt("sdpMLineIndex"), it.getString("candidate"))) }
         }
+    }
+
+    private fun sendVideoMetadata(metadata: JSONObject, encoded: Any) {
+        metadata.put("type", "video-metadata").put("encoded", encoded).put("received", JSONObject.NULL)
+        socket?.send(metadata.toString())
     }
 
     private fun createOffer(viewer: String) {

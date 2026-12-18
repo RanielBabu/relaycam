@@ -161,6 +161,9 @@ test('camera controls report capabilities and send commands only to the Target p
     assert.equal(await second.locator('[aria-label^="Select camera"]').isEnabled(), false);
     await first.locator('[aria-label^="Select camera"]').selectOption('front-0');
     assert.equal((await waitMessage(ids[0], 'camera-command')).control, 'camera');
+    await studio.waitForFunction(id => /camera applied/.test(document.querySelector(`[data-phone-id="${id}"] .camera-result`).textContent), ids[0]);
+    assert.match(await first.locator('.camera-result').textContent(), /camera applied · front-0/);
+    assert.doesNotMatch(await first.locator('.camera-result').textContent(), /adjusted/);
     assert.equal(received.get(ids[1]).some(message => message.type === 'camera-command'), false);
     await second.locator('button[aria-label^="Make Target"]').click();
     assert.equal(await second.locator('[aria-label^="Select camera"]').isEnabled(), true);
@@ -175,6 +178,46 @@ test('camera controls report capabilities and send commands only to the Target p
   } finally {
     await studio.close();
     phones.forEach(phone => phone.close());
+  }
+});
+
+test('Studio exposes only advertised stream profiles and reports profile command outcomes', async () => {
+  const id = `profiles-${Date.now()}`;
+  const studio = await browser.newPage();
+  const phone = new WebSocket(`${base.replace('http', 'ws')}/?role=phone&id=${id}`);
+  const received = [];
+  phone.on('message', raw => {
+    const message = JSON.parse(raw.toString());
+    received.push(message);
+    if (message.type === 'camera-capabilities-request') phone.send(JSON.stringify({
+      type: 'camera-capabilities', selectedCamera: 'back-0', cameras: [{
+        id: 'back-0', facing: 'back', focalLengthsMm: [4.2], physicalLenses: [], physicalLensSelectionAvailable: false,
+        autofocus: true, focusLock: true, manualFocus: true, minFocusDistanceDiopters: 8, tapToFocus: true,
+        zoom: { available: true, min: 1, max: 4, type: 'sensor' },
+        profiles: [{ id: '1280x720@30', width: 1280, height: 720, fps: 30 }, { id: '640x480@24', width: 640, height: 480, fps: 24 }],
+        activeProfile: '1280x720@30'
+      }]
+    }));
+    if (message.type === 'camera-command' && message.control === 'profile') phone.send(JSON.stringify({
+      type: 'camera-result', commandId: message.commandId, control: 'profile', status: 'applied', applied: '640x480@24', confirmed: true
+    }));
+  });
+  await once(phone, 'open');
+  try {
+    await studio.goto(base);
+    await studio.locator('#phoneId').fill(id);
+    await studio.locator('#addFeed').click();
+    await studio.waitForFunction(id => document.querySelector(`[data-phone-id="${id}"] .profile-select`)?.options.length === 2, id);
+    const card = studio.locator(`[data-phone-id="${id}"]`);
+    assert.equal(await card.locator('.profile-select').isEnabled(), true);
+    await card.locator('.profile-select').selectOption('640x480@24');
+    await new Promise(resolve => setTimeout(resolve, 250));
+    assert.equal(received.some(message => message.type === 'camera-command' && message.control === 'profile' && message.value === '640x480@24'), true);
+    await studio.waitForFunction(() => document.querySelector('.camera-result').textContent.length > 0 && !document.querySelector('.camera-result').textContent.startsWith('Applying'), null, { timeout: 3000 });
+    assert.match(await card.locator('.camera-result').textContent(), /profile.*applied/);
+  } finally {
+    await studio.close();
+    phone.close();
   }
 });
 

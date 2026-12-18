@@ -1,0 +1,15 @@
+{
+  "name": "relaycam-mvp",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server/index.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "ws": "^8.18.3"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.66.0"
+  }
+}

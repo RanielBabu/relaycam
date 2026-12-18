@@ -256,7 +256,11 @@
             feed.result.textContent = `${message.control} failed: ${message.reason}`;
             if (message.control === 'camera' && feed.selectedCamera) feed.cameraSelect.value = feed.selectedCamera;
           } else {
-            const adjusted = pending.value !== undefined && message.applied !== undefined && Number(message.applied) !== Number(pending.value);
+            const adjusted = pending.value !== undefined && message.applied !== undefined && (
+              pending.control === 'camera'
+                ? message.applied !== pending.value
+                : ['zoom', 'manual-focus'].includes(pending.control) && Number(message.applied) !== Number(pending.value)
+            );
             feed.result.textContent = message.confirmed
               ? `${message.control} ${adjusted ? `adjusted · applied ${typeof message.applied === 'object' ? JSON.stringify(message.applied) : message.applied}` : `applied · ${message.applied === undefined ? 'confirmed' : typeof message.applied === 'object' ? JSON.stringify(message.applied) : message.applied}`}`
               : `${message.control} accepted · applied value unconfirmed${message.applied !== undefined ? ` · reported ${message.applied}` : ''}`;

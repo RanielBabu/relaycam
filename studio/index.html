@@ -130,12 +130,20 @@
       const result = document.createElement('p');
       result.className = 'camera-result';
       result.setAttribute('role', 'status');
-      controls.append(capability, cameraSelect, zoom, focusActions, manualFocus, exposureActions, isoLabel, shutterLabel, whiteBalanceActions, temperatureLabel, unavailable, result);
+      const profileSelect = document.createElement('select');
+      profileSelect.className = 'profile-select';
+      profileSelect.setAttribute('aria-label', `Stream profile for ${id}`);
+      profileSelect.disabled = true;
+      const metrics = document.createElement('p');
+      metrics.className = 'video-metadata';
+      metrics.textContent = 'Capture: unavailable · Encoded: unavailable · Received: awaiting video';
+      controls.append(capability, cameraSelect, profileSelect, metrics, zoom, focusActions, manualFocus, exposureActions, isoLabel, shutterLabel, whiteBalanceActions, temperatureLabel, unavailable, result);
       card.append(header, status, video, obsLabel, controls);
       feedList.append(card);
-      const feed = { card, status, target, video, socket: null, peer: null, capability, cameraSelect, zoomRange, zoomValue, autofocus, focusLock, focusRange, focusValue, autoExposure, exposureState, isoRange, isoValue, shutterRange, shutterValue, autoWhiteBalance, whiteBalanceState, temperatureRange, temperatureValue, result, cameraCapabilities: [], selectedCamera: null, pending: new Map(), unavailable };
+      const feed = { card, status, target, video, socket: null, peer: null, capability, cameraSelect, profileSelect, metrics, zoomRange, zoomValue, autofocus, focusLock, focusRange, focusValue, autoExposure, exposureState, isoRange, isoValue, shutterRange, shutterValue, autoWhiteBalance, whiteBalanceState, temperatureRange, temperatureValue, result, cameraCapabilities: [], selectedCamera: null, pending: new Map(), unavailable };
       feeds.set(id, feed);
       cameraSelect.addEventListener('change', () => sendCameraCommand(id, 'camera', cameraSelect.value));
+      profileSelect.addEventListener('change', () => sendCameraCommand(id, 'profile', profileSelect.value));
       zoomRange.addEventListener('change', () => sendCameraCommand(id, 'zoom', Number(zoomRange.value)));
       focusRange.addEventListener('change', () => sendCameraCommand(id, 'manual-focus', Number(focusRange.value)));
       autoExposure.addEventListener('click', () => sendCameraCommand(id, 'auto-exposure'));
@@ -163,6 +171,7 @@
       const targeted = feed.target.getAttribute('aria-pressed') === 'true';
       const camera = feed.cameraCapabilities.find(item => item.id === feed.selectedCamera);
       feed.cameraSelect.disabled = !targeted || !feed.cameraSelect.options.length;
+      feed.profileSelect.disabled = !targeted || !feed.profileSelect.options.length;
       feed.cameraSelect.value = camera?.id ?? '';
       feed.zoomRange.disabled = !targeted || !camera?.zoom?.available;
       feed.autofocus.disabled = !targeted || !camera?.autofocus;
@@ -224,6 +233,14 @@
           }));
           feed.selectedCamera = message.selectedCamera;
           const selected = feed.cameraCapabilities.find(camera => camera.id === feed.selectedCamera);
+          feed.profileSelect.replaceChildren(...(selected?.profiles ?? []).map(profile => {
+            const option = document.createElement('option');
+            option.value = profile.id;
+            option.textContent = `${profile.width}×${profile.height} @ ${profile.fps} fps`;
+            option.selected = profile.id === selected.activeProfile;
+            return option;
+          }));
+          feed.activeProfile = selected?.activeProfile;
           if (selected) {
             feed.zoomRange.min = selected.zoom?.min ?? '1';
             feed.zoomRange.max = selected.zoom?.max ?? '1';
@@ -260,12 +277,23 @@
           if (message.status === 'failed') {
             feed.result.textContent = `${message.control} failed: ${message.reason}`;
             if (message.control === 'camera' && feed.selectedCamera) feed.cameraSelect.value = feed.selectedCamera;
+            if (message.control === 'profile' && feed.activeProfile) feed.profileSelect.value = feed.activeProfile;
           } else {
-            const adjusted = pending.value !== undefined && message.applied !== undefined && Number(message.applied) !== Number(pending.value);
+            const adjusted = message.status === 'adjusted' || pending.value !== undefined && message.applied !== undefined && (
+              ['camera', 'profile'].includes(pending.control)
+                ? message.applied !== pending.value
+                : pending.control === 'manual-exposure' && typeof message.applied === 'object'
+                  ? message.applied.iso !== pending.value?.iso || message.applied.exposureTimeNs !== pending.value?.exposureTimeNs
+                  : ['zoom', 'manual-focus'].includes(pending.control) && Number(message.applied) !== Number(pending.value)
+            );
             feed.result.textContent = message.confirmed
               ? `${message.control} ${adjusted ? `adjusted · applied ${typeof message.applied === 'object' ? JSON.stringify(message.applied) : message.applied}` : `applied · ${message.applied === undefined ? 'confirmed' : typeof message.applied === 'object' ? JSON.stringify(message.applied) : message.applied}`}`
               : `${message.control} accepted · applied value unconfirmed${message.applied !== undefined ? ` · reported ${message.applied}` : ''}`;
             if (message.control === 'camera') feed.selectedCamera = message.applied;
+            if (message.control === 'profile' && message.applied) {
+              feed.activeProfile = message.applied;
+              feed.profileSelect.value = message.applied;
+            }
             if (message.control === 'zoom' && message.applied !== undefined) {
               feed.zoomRange.value = message.applied;
               feed.zoomValue.textContent = `${feed.cameraCapabilities.find(item => item.id === feed.selectedCamera)?.zoom?.type ?? 'Zoom'} zoom · ${message.applied}×`;
@@ -291,6 +319,13 @@
           updateCameraControls(feed);
           return;
         }
+        if (message.type === 'video-metadata') {
+          const describe = value => value?.width && value?.height ? `${value.width}×${value.height} @ ${value.fps ?? '—'} fps` : 'unavailable';
+          feed.captureMetadata = message.capture;
+          feed.encodedMetadata = message.encoded;
+          feed.metrics.textContent = `Capture: ${describe(feed.captureMetadata)} · Encoded: ${describe(feed.encodedMetadata)} · Received: ${describe(feed.receivedMetadata)}`;
+          return;
+        }
         if (message.type === 'phone-state') {
           feed.status.textContent = message.state === 'connected' ? 'Connected · waiting for video' : 'Offline';
           if (message.state === 'offline') {
@@ -307,6 +342,18 @@
           peer.addEventListener('track', event => {
             feed.video.srcObject = event.streams[0];
             feed.status.textContent = 'Connected · waiting for video';
+            const reportReceived = () => {
+              const received = { width: feed.video.videoWidth, height: feed.video.videoHeight, fps: null };
+              feed.receivedMetadata = received;
+              feed.socket?.send(JSON.stringify({ type: 'video-metadata-request' }));
+              const prior = feed.lastFrameAt;
+              const now = performance.now();
+              if (prior) received.fps = Math.round(1000 / (now - prior));
+              feed.lastFrameAt = now;
+              feed.metrics.textContent = `Capture: awaiting phone · Encoded: awaiting phone · Received: ${received.width}×${received.height} @ ${received.fps ?? '—'} fps`;
+              if (feed.video.requestVideoFrameCallback) feed.video.requestVideoFrameCallback(reportReceived);
+            };
+            if (feed.video.requestVideoFrameCallback) feed.video.requestVideoFrameCallback(reportReceived);
           });
           peer.addEventListener('icecandidate', event => {
             if (event.candidate) socket.send(JSON.stringify({ type: 'ice', candidate: event.candidate, viewer: 'studio' }));

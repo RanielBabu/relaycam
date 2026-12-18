@@ -7,6 +7,7 @@
   <style>
     :root{color-scheme:dark;font:16px system-ui,sans-serif;background:#111827;color:#f3f4f6}body{margin:0;padding:2rem}main{max-width:1100px;margin:auto}h1{margin-bottom:.3rem}.muted{color:#9ca3af}.add-feed,.feed{padding:1rem;background:#1f2937;border:1px solid #374151;border-radius:12px;margin:1rem 0}.add-feed{display:flex;gap:.6rem;align-items:end;flex-wrap:wrap}label{display:grid;gap:.35rem}input,button{font:inherit;min-block-size:44px;padding:.65rem .8rem;border-radius:8px;border:1px solid #4b5563}button{background:#374151;color:inherit;cursor:pointer}button:hover{background:#4b5563}button[aria-pressed=true]{background:#0f766e;border-color:#2dd4bf}button:focus-visible,input:focus-visible{outline:3px solid #2dd4bf;outline-offset:2px}.feeds{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,440px),1fr));gap:1rem}.feed{margin:0}.feed header{display:flex;justify-content:space-between;gap:1rem;align-items:center}.feed h2{font-size:1.1rem;margin:.2rem 0}.status{color:#fbbf24;min-height:1.5em}video{display:block;width:100%;aspect-ratio:16/9;background:#030712;object-fit:contain}.obs-url{overflow-wrap:anywhere;color:#cbd5e1;font-size:.9rem}.camera-controls{display:grid;gap:.5rem;margin-top:.75rem;padding-top:.75rem;border-top:1px solid #374151}.camera-controls select{max-width:100%;background:#1f2937;color:inherit}.camera-capabilities,.camera-result{margin:0;color:#cbd5e1;font-size:.9rem}.camera-controls fieldset{display:flex;gap:.65rem;align-items:center;flex-wrap:wrap;border:0;padding:0;margin:.25rem 0}.camera-controls label{display:flex;gap:.5rem;align-items:center}.camera-controls input[type=range]{width:min(240px,55vw);accent-color:#2dd4bf}.camera-controls button{min-height:40px}.camera-controls button:disabled,.camera-controls input:disabled{opacity:.5}.empty{color:#9ca3af;padding:1rem 0}
     .feed-quality{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:.35rem;margin:.65rem 0;color:#cbd5e1;font-size:.9rem}.feed-quality span{padding:.35rem;background:#111827;border-radius:6px}
+    .preview-wrap{position:relative;background:#030712}.preview-wrap video{display:block}.focus-peaking{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}.focus-warning{position:absolute;left:.5rem;bottom:.5rem;margin:0;padding:.25rem .5rem;border-radius:4px;background:#7f1d1d;color:#fee2e2;font-size:.85rem}.focus-warning[hidden]{display:none}.focus-toggle{margin-top:.5rem}
   </style>
 </head>
 <body>
@@ -78,6 +79,8 @@
       status.className = 'status';
       status.setAttribute('role', 'status');
       status.textContent = 'Connecting to phone…';
+      const preview = document.createElement('div');
+      preview.className = 'preview-wrap';
       const video = document.createElement('video');
       video.autoplay = true;
       video.playsInline = true;
@@ -86,6 +89,21 @@
       quality.className = 'feed-quality';
       quality.setAttribute('aria-label', `Feed quality for ${id}`);
       quality.innerHTML = '<span>Latency: Not established</span><span>Resolution: Waiting for video</span><span>Frame rate: Not reported</span><span>Bitrate: Not reported</span><span>Dropped frames: Not reported</span>';
+      const peaking = document.createElement('canvas');
+      peaking.className = 'focus-peaking';
+      peaking.dataset.state = 'disabled';
+      peaking.hidden = true;
+      const focusWarning = document.createElement('p');
+      focusWarning.className = 'focus-warning';
+      focusWarning.setAttribute('role', 'status');
+      focusWarning.hidden = true;
+      preview.append(video, peaking, focusWarning);
+      const focusToggle = document.createElement('button');
+      focusToggle.type = 'button';
+      focusToggle.className = 'focus-toggle';
+      focusToggle.textContent = 'Enable focus peaking';
+      focusToggle.setAttribute('aria-pressed', 'false');
+      focusToggle.setAttribute('aria-label', 'Enable focus peaking');
       const obsLabel = document.createElement('p');
       obsLabel.className = 'obs-url';
       obsLabel.textContent = `OBS Browser Source: ${location.origin}/obs?id=${encodeURIComponent(id)}`;
@@ -181,10 +199,20 @@
       metrics.className = 'video-metadata';
       metrics.textContent = 'Capture: unavailable · Encoded: unavailable · Received: awaiting video';
       controls.append(capability, cameraSelect, profileSelect, metrics, zoom, focusActions, manualFocus, exposureActions, isoLabel, shutterLabel, whiteBalanceActions, temperatureLabel, unavailable, result);
-      card.append(header, status, video, quality, obsLabel, source, provision, controls);
+      card.append(header, status, preview, quality, focusToggle, obsLabel, source, provision, controls);
       feedList.append(card);
-      const feed = { card, status, target, video, quality, statsTimer: null, previousStats: null, socket: null, peer: null, capability, cameraSelect, profileSelect, metrics, zoomRange, zoomValue, autofocus, focusLock, focusRange, focusValue, autoExposure, exposureState, isoRange, isoValue, shutterRange, shutterValue, autoWhiteBalance, whiteBalanceState, temperatureRange, temperatureValue, result, cameraCapabilities: [], selectedCamera: null, pending: new Map(), unavailable };
+      const feed = { card, status, target, video, quality, peaking, focusWarning, focusToggle, peakingEnabled: false, lastPeakingAt: 0, lastPeakingStartedAt: 0, lastPeakingVideoTime: -1, peakingSource: document.createElement('canvas'), statsTimer: null, previousStats: null, socket: null, peer: null, capability, cameraSelect, profileSelect, metrics, zoomRange, zoomValue, autofocus, focusLock, focusRange, focusValue, autoExposure, exposureState, isoRange, isoValue, shutterRange, shutterValue, autoWhiteBalance, whiteBalanceState, temperatureRange, temperatureValue, result, cameraCapabilities: [], selectedCamera: null, pending: new Map(), unavailable };
       feeds.set(id, feed);
+      focusToggle.addEventListener('click', () => {
+        feed.peakingEnabled = !feed.peakingEnabled;
+        focusToggle.setAttribute('aria-pressed', String(feed.peakingEnabled));
+        focusToggle.textContent = feed.peakingEnabled ? 'Disable focus peaking' : 'Enable focus peaking';
+        focusToggle.setAttribute('aria-label', focusToggle.textContent);
+        peaking.hidden = !feed.peakingEnabled;
+        focusWarning.hidden = true;
+        if (feed.peakingEnabled) updatePeaking(feed);
+        else { peaking.dataset.state = 'disabled'; peaking.dataset.edgePixels = '0'; peaking.getContext('2d').clearRect(0, 0, peaking.width, peaking.height); }
+      });
       cameraSelect.addEventListener('change', () => sendCameraCommand(id, 'camera', cameraSelect.value));
       profileSelect.addEventListener('change', () => sendCameraCommand(id, 'profile', profileSelect.value));
       zoomRange.addEventListener('change', () => sendCameraCommand(id, 'zoom', Number(zoomRange.value)));
@@ -206,9 +234,79 @@
           : { left: bounds.left + (bounds.width - bounds.height * video.videoWidth / video.videoHeight) / 2, top: bounds.top, width: bounds.height * video.videoWidth / video.videoHeight, height: bounds.height };
         sendCameraCommand(id, 'tap-focus', { x: (event.clientX - rect.left) / rect.width, y: (event.clientY - rect.top) / rect.height });
       });
+      video.addEventListener('playing', () => { if (feed.peakingEnabled) updatePeaking(feed); });
       setTarget(feeds.size === 1 ? id : targetPhoneId);
       connect(id, feed);
     }
+
+    function updatePeaking(feed) {
+      if (!feed.peakingEnabled || !feed.video.videoWidth) return;
+      const currentVideoTime = feed.video.currentTime;
+      if (currentVideoTime === feed.lastPeakingVideoTime) {
+        const requestNext = feed.video.requestVideoFrameCallback?.bind(feed.video);
+        if (requestNext) requestNext(() => updatePeaking(feed));
+        else requestAnimationFrame(() => updatePeaking(feed));
+        return;
+      }
+      feed.lastPeakingVideoTime = currentVideoTime;
+      const canvas = feed.peaking;
+      const source = feed.peakingSource;
+      const width = Math.min(320, feed.video.videoWidth);
+      const height = Math.max(1, Math.round(width * feed.video.videoHeight / feed.video.videoWidth));
+      const started = performance.now();
+      const frameInterval = feed.lastPeakingStartedAt ? started - feed.lastPeakingStartedAt : 0;
+      feed.lastPeakingStartedAt = started;
+      source.width = canvas.width = width;
+      source.height = canvas.height = height;
+      const sourceContext = source.getContext('2d', { willReadFrequently: true });
+      sourceContext.drawImage(feed.video, 0, 0, width, height);
+      const pixels = sourceContext.getImageData(0, 0, width, height).data;
+      const output = canvas.getContext('2d');
+      const overlay = output.createImageData(width, height);
+      let edgePixels = 0;
+      const luma = p => pixels[p] * .299 + pixels[p + 1] * .587 + pixels[p + 2] * .114;
+      for (let y = 1; y < height - 1; y++) for (let x = 1; x < width - 1; x++) {
+        const i = (y * width + x) * 4;
+        if (Math.abs(luma(i) - luma(i + 4)) + Math.abs(luma(i) - luma(i + width * 4)) < 50) continue;
+        overlay.data[i] = 45; overlay.data[i + 1] = 255; overlay.data[i + 2] = 80; overlay.data[i + 3] = 220;
+        edgePixels++;
+      }
+      if (frameInterval > 0 && performance.now() - started >= frameInterval) {
+        feed.peakingEnabled = false;
+        feed.focusToggle.setAttribute('aria-pressed', 'false');
+        feed.focusToggle.textContent = 'Enable focus peaking';
+        feed.focusToggle.setAttribute('aria-label', 'Enable focus peaking');
+        canvas.hidden = true;
+        canvas.dataset.state = 'warning';
+        output.clearRect(0, 0, width, height);
+        feed.focusWarning.textContent = 'Focus peaking paused: preview processing is too slow.';
+        feed.focusWarning.hidden = false;
+        return;
+      }
+      output.putImageData(overlay, 0, 0);
+      canvas.dataset.state = 'current';
+      canvas.dataset.edgePixels = String(edgePixels);
+      feed.focusWarning.hidden = true;
+      feed.lastPeakingAt = performance.now();
+      const request = feed.video.requestVideoFrameCallback?.bind(feed.video);
+      if (request) request(() => updatePeaking(feed));
+      else requestAnimationFrame(() => updatePeaking(feed));
+    }
+
+    setInterval(() => {
+      for (const feed of feeds.values()) {
+        if (!feed.peakingEnabled || !feed.lastPeakingAt || performance.now() - feed.lastPeakingAt < 500) continue;
+        feed.peakingEnabled = false;
+        feed.peaking.hidden = true;
+        feed.peaking.dataset.state = 'warning';
+        feed.peaking.getContext('2d').clearRect(0, 0, feed.peaking.width, feed.peaking.height);
+        feed.focusToggle.setAttribute('aria-pressed', 'false');
+        feed.focusToggle.textContent = 'Enable focus peaking';
+        feed.focusToggle.setAttribute('aria-label', 'Enable focus peaking');
+        feed.focusWarning.textContent = 'Focus peaking paused: preview frames are not current.';
+        feed.focusWarning.hidden = false;
+      }
+    }, 250);
 
     function updateCameraControls(feed) {
       const targeted = feed.target.getAttribute('aria-pressed') === 'true';

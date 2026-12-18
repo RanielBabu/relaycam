@@ -176,7 +176,7 @@ test('camera controls report capabilities and send commands only to the Target p
     assert.match(await first.locator('.camera-result').textContent(), /camera applied · front-0/);
     assert.doesNotMatch(await first.locator('.camera-result').textContent(), /adjusted/);
     assert.equal(received.get(ids[1]).some(message => message.type === 'camera-command'), false);
-    await second.locator('button[aria-pressed="false"]').click();
+    await second.locator('button[aria-label^="Make Target"]').click();
     assert.equal(await second.locator('[aria-label^="Select camera"]').isEnabled(), true);
     await second.locator('input[type=range]').first().evaluate(input => { input.value = '2.5'; input.dispatchEvent(new Event('change', { bubbles: true })); });
     const zoom = await waitMessage(ids[1], 'camera-command');
@@ -421,4 +421,69 @@ test('Studio provisions OBS connection details and a stable source for each phon
     });
     assert.equal(await studio.evaluate(() => localStorage.getItem('relaycam.obs.address')), 'ws://192.168.1.9:4455');
   } finally { phone.close(); await studio.close(); }
+});
+
+test('focus peaking follows current Studio preview frames without changing OBS video', async () => {
+  const id = `peaking-${Date.now()}`;
+  const studio = await browser.newPage();
+  const obs = await browser.newPage();
+  try {
+    await studio.goto(base);
+    await studio.locator('#phoneId').fill(id);
+    await studio.locator('#addFeed').click();
+    const preview = studio.locator(`[data-phone-id="${id}"] video`);
+    await preview.evaluate(video => {
+      const source = document.createElement('canvas');
+      source.width = 160;
+      source.height = 90;
+      const context = source.getContext('2d');
+      context.fillStyle = '#000';
+      context.fillRect(0, 0, 80, 90);
+      context.fillStyle = '#fff';
+      context.fillRect(80, 0, 80, 90);
+      video.srcObject = source.captureStream(10);
+      window.peakingTrack = video.srcObject.getVideoTracks()[0];
+    });
+    await obs.goto(`${base}/obs?id=${id}`);
+    await obs.locator('video').evaluate(video => {
+      const source = document.createElement('canvas');
+      source.width = 160;
+      source.height = 90;
+      const context = source.getContext('2d');
+      context.fillStyle = '#000';
+      context.fillRect(0, 0, 80, 90);
+      context.fillStyle = '#fff';
+      context.fillRect(80, 0, 80, 90);
+      video.srcObject = source.captureStream(10);
+    });
+    await obs.waitForFunction(() => document.querySelector('video').currentTime > 0.2);
+
+    const card = studio.locator(`[data-phone-id="${id}"]`);
+    const toggle = card.getByRole('button', { name: 'Enable focus peaking' });
+    await toggle.click();
+    await studio.waitForFunction(id => {
+      const overlay = document.querySelector(`[data-phone-id="${id}"] .focus-peaking`);
+      return overlay && overlay.dataset.state === 'current' && overlay.dataset.edgePixels !== '0';
+    }, id);
+    assert.equal(await card.locator('.focus-peaking').isVisible(), true);
+    const overlayPixel = await card.locator('.focus-peaking').evaluate(canvas => [...canvas.getContext('2d').getImageData(79, 45, 1, 1).data]);
+    const receivedPixel = await obs.locator('video').evaluate(video => {
+      const sample = document.createElement('canvas');
+      sample.width = sample.height = 1;
+      const context = sample.getContext('2d');
+      context.drawImage(video, 80, 45, 1, 1, 0, 0, 1, 1);
+      return [...context.getImageData(0, 0, 1, 1).data];
+    });
+    assert.ok(overlayPixel[1] > overlayPixel[0] && overlayPixel[3] > 0, 'Studio should show a green edge overlay');
+    assert.ok(receivedPixel[0] > 240 && receivedPixel[1] > 240 && receivedPixel[2] > 240, 'the received video should remain white at the edge');
+    await card.getByRole('button', { name: 'Disable focus peaking' }).click();
+    assert.equal(await card.locator('.focus-peaking').isVisible(), false);
+    assert.equal(await obs.locator('canvas, .focus-peaking').count(), 0);
+    await card.getByRole('button', { name: 'Enable focus peaking' }).click();
+    await studio.evaluate(() => window.peakingTrack.stop());
+    await card.getByRole('status').filter({ hasText: 'Focus peaking paused: preview frames are not current.' }).waitFor({ state: 'visible', timeout: 3000 });
+    assert.equal(await card.locator('.focus-peaking').isVisible(), false);
+  } finally {
+    await Promise.all([studio.close(), obs.close()]);
+  }
 });

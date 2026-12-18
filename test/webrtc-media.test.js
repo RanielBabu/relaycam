@@ -178,6 +178,94 @@ test('camera controls report capabilities and send commands only to the Target p
   }
 });
 
+test('Target exposure and white-balance commands leave both live synthetic feeds advancing', async () => {
+  const ids = [`exposure-a-${Date.now()}`, `exposure-b-${Date.now()}`];
+  const studio = await browser.newPage();
+  const phones = [];
+  try {
+    await studio.goto(base);
+    for (const id of ids) {
+      await studio.locator('#phoneId').fill(id);
+      await studio.locator('#addFeed').click();
+      const phone = await browser.newPage(); phones.push(phone);
+      await phone.goto(base);
+      await phone.evaluate(async id => {
+        const socket = new WebSocket(`${location.origin.replace('http', 'ws')}/?role=phone&id=${id}`);
+        const peer = new RTCPeerConnection({ iceServers: [] });
+        const canvas = document.createElement('canvas'); canvas.width = 160; canvas.height = 90;
+        const context = canvas.getContext('2d'); let frame = 0;
+        window.frameTimer = setInterval(() => { context.fillStyle = frame++ % 2 ? '#fc0' : '#39f'; context.fillRect(0, 0, 160, 90); }, 40);
+        const track = canvas.captureStream(24).getVideoTracks()[0];
+        peer.addTrack(track, new MediaStream([track]));
+        peer.onicecandidate = ({ candidate }) => candidate && socket.send(JSON.stringify({ type: 'ice', viewer: 'studio', candidate }));
+        socket.onmessage = async ({ data }) => {
+          const message = JSON.parse(data);
+          if (message.type === 'viewer-ready') {
+            const offer = await peer.createOffer(); await peer.setLocalDescription(offer);
+            socket.send(JSON.stringify({ type: 'offer', viewer: 'studio', sdp: offer.sdp }));
+          } else if (message.type === 'answer') await peer.setRemoteDescription(message);
+          else if (message.type === 'ice') await peer.addIceCandidate(message.candidate);
+          else if (message.type === 'camera-capabilities-request') socket.send(JSON.stringify({
+            type: 'camera-capabilities', selectedCamera: 'back', cameras: [{
+              id: 'back', facing: 'back', autofocus: true, focusLock: true, manualFocus: true,
+              zoom: { available: false, min: 1, max: 1, type: 'sensor' },
+              exposure: { auto: true, manual: true, isoMin: 50, isoMax: 800, exposureTimeMinNs: 100000, exposureTimeMaxNs: 30000000 },
+              whiteBalance: { auto: true, manual: true, temperatureMin: 2000, temperatureMax: 9000 }
+            }]
+          }));
+          else if (message.type === 'camera-command') {
+            window.commands = [...(window.commands ?? []), message];
+            const result = { type: 'camera-result', commandId: message.commandId, control: message.control };
+            if (message.control === 'manual-white-balance') Object.assign(result, { status: 'applied', confirmed: false });
+            else if (message.control === 'auto-exposure') Object.assign(result, { status: 'failed', reason: 'exposure mode could not be changed' });
+            else Object.assign(result, { status: 'applied', confirmed: true, applied: { iso: 250, exposureTimeNs: 12000000 } });
+            socket.send(JSON.stringify(result));
+          }
+        };
+        window.testPhone = { socket, peer, track };
+        await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject; });
+        socket.send(JSON.stringify({ type: 'camera-capabilities', selectedCamera: 'back', cameras: [{
+          id: 'back', facing: 'back', autofocus: true, focusLock: true, manualFocus: true,
+          zoom: { available: false, min: 1, max: 1, type: 'sensor' },
+          exposure: { auto: true, manual: true, isoMin: 50, isoMax: 800, exposureTimeMinNs: 100000, exposureTimeMaxNs: 30000000 },
+          whiteBalance: { auto: true, manual: true, temperatureMin: 2000, temperatureMax: 9000 }
+        }] }));
+      }, id);
+      await studio.waitForFunction(id => document.querySelector(`[data-phone-id="${id}"] video`)?.videoWidth === 160, id, { timeout: 10000 });
+    }
+
+    const firstVideo = studio.locator(`[data-phone-id="${ids[0]}"] video`);
+    const secondVideo = studio.locator(`[data-phone-id="${ids[1]}"] video`);
+    const initialTimes = await Promise.all([firstVideo, secondVideo].map(video => video.evaluate(element => element.currentTime)));
+    const firstFeed = studio.locator(`[data-phone-id="${ids[0]}"]`);
+    const secondFeed = studio.locator(`[data-phone-id="${ids[1]}"]`);
+    await firstFeed.locator('input[type=range]').nth(2).evaluate(input => { input.value = '200'; input.dispatchEvent(new Event('change', { bubbles: true })); });
+    await firstFeed.locator('.camera-result').waitFor({ state: 'visible' });
+    await studio.waitForFunction(id => /adjusted.*250/.test(document.querySelector(`[data-phone-id="${id}"] .camera-result`).textContent), ids[0]);
+    await firstFeed.locator('input[type=range]').nth(4).evaluate(input => { input.value = '5000'; input.dispatchEvent(new Event('change', { bubbles: true })); });
+    await phones[0].waitForFunction(() => window.commands?.length === 2, null, { timeout: 5000 });
+    await studio.waitForFunction(id => /unconfirmed/.test(document.querySelector(`[data-phone-id="${id}"] .camera-result`).textContent), ids[0]);
+    await secondFeed.locator('button[aria-pressed="false"]').click();
+    await secondFeed.locator('button').filter({ hasText: 'Auto exposure' }).click();
+    await phones[1].waitForFunction(() => window.commands?.length === 1, null, { timeout: 5000 });
+    await studio.waitForFunction(id => /failed: exposure mode could not be changed/.test(document.querySelector(`[data-phone-id="${id}"] .camera-result`).textContent), ids[1]);
+    const commandsSeen = await Promise.all(phones.map(phone => phone.evaluate(() => window.commands ?? [])));
+    assert.deepEqual(commandsSeen[0].map(command => command.control), ['manual-exposure', 'manual-white-balance']);
+    assert.deepEqual(commandsSeen[1].map(command => command.control), ['auto-exposure']);
+    assert.deepEqual(commandsSeen[0][0].value, { iso: 200, exposureTimeNs: 10000000 });
+    await Promise.all([firstVideo, secondVideo].map((video, index) => video.evaluate(async (element, start) => {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('video did not continue after camera control')), 5000);
+        const poll = () => element.currentTime > start + 0.4 ? (clearTimeout(timer), resolve()) : requestAnimationFrame(poll);
+        poll();
+      });
+    }, initialTimes[index])));
+  } finally {
+    await Promise.all(phones.map(phone => phone.evaluate(() => { clearInterval(window.frameTimer); window.testPhone?.track.stop(); window.testPhone?.socket.close(); window.testPhone?.peer.close(); }).catch(() => {})));
+    await Promise.all([studio, ...phones].map(page => page.close()));
+  }
+});
+
 test('synthetic browser video reaches Studio and OBS over WebRTC', async () => {
   const id = `media-${Date.now()}`;
   const studio = await browser.newPage();

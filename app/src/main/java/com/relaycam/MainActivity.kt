@@ -148,6 +148,12 @@ class MainActivity : Activity() {
             "autofocus" -> activeCapturer.setAutofocus(result)
             "focus-lock" -> activeCapturer.lockFocus(result)
             "manual-focus" -> activeCapturer.setManualFocus(message.optDouble("value", Double.NaN).toFloat(), result)
+            "auto-exposure" -> activeCapturer.setAutomaticExposure(result)
+            "manual-exposure" -> message.optJSONObject("value")?.let { exposure ->
+                activeCapturer.setManualExposure(exposure.optInt("iso", -1), exposure.optLong("exposureTimeNs", -1), result)
+            } ?: result(NativeCameraCapturer.Result("failed", reason = "Manual exposure requires ISO and exposure time"))
+            "auto-white-balance" -> activeCapturer.setAutomaticWhiteBalance(result)
+            "manual-white-balance" -> activeCapturer.setManualWhiteBalance(message.optInt("value", -1), result)
             "tap-focus" -> activeCapturer.tapToFocus(message.optDouble("x", Double.NaN).toFloat(), message.optDouble("y", Double.NaN).toFloat(), result)
             else -> result(NativeCameraCapturer.Result("failed", reason = "Unsupported camera control: $control"))
         }

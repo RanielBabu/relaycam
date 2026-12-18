@@ -431,7 +431,7 @@ test('an interrupted phone feed stays identifiable and recovers without stopping
           socket.send(JSON.stringify({ type: 'offer', viewer: message.viewer, sdp: offer.sdp }));
         } else if (message.type === 'answer') await peers.get(message.viewer)?.setRemoteDescription(message);
         else if (message.type === 'ice') await peers.get(message.viewer)?.addIceCandidate(message.candidate);
-        else if (message.type === 'video-received') window.videoReceipts.push(message.viewer);
+        else if (message.type === 'video-received') window.videoReceipts.push(message);
       };
       window.testMedia = { socket, peers };
       await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject; });
@@ -452,7 +452,7 @@ test('an interrupted phone feed stays identifiable and recovers without stopping
       studio.locator(`[data-phone-id="${id}"] video`).waitFor({ state: 'attached' }),
       receivers[index].waitForFunction(() => document.querySelector('video').videoWidth === 160, null, { timeout: 15000 })
     ]));
-    await phones[1].waitForFunction(() => window.videoReceipts.includes('obs'));
+    await phones[1].waitForFunction(() => window.videoReceipts.some(receipt => receipt.viewer === 'obs' && receipt.width > 0 && receipt.height > 0 && receipt.mediaTime > 0));
     const stableBefore = await studio.locator(`[data-phone-id="${ids[1]}"] video`).evaluate(video => video.currentTime);
     await phones[0].evaluate(() => window.testMedia.socket.close());
     await studio.waitForFunction(id => document.querySelector(`[data-phone-id="${id}"] .status`).textContent === 'Offline', ids[0]);
@@ -462,7 +462,9 @@ test('an interrupted phone feed stays identifiable and recovers without stopping
 
     const recoveredPhone = await startPhone(ids[0], '#ff0000');
     await receivers[0].waitForFunction(() => document.querySelector('video').videoWidth === 160 && document.querySelector('video').currentTime > 0.5, null, { timeout: 15000 });
-    await recoveredPhone.waitForFunction(() => window.videoReceipts.includes('obs'));
+    await recoveredPhone.waitForFunction(() => window.videoReceipts.some(receipt => receipt.viewer === 'obs' && receipt.width > 0 && receipt.height > 0 && receipt.mediaTime > 0));
+    const receipt = await recoveredPhone.evaluate(() => window.videoReceipts.find(item => item.viewer === 'obs'));
+    assert.ok(receipt.width > 0 && receipt.height > 0 && receipt.mediaTime > 0, 'OBS recovery acknowledgement must follow a decoded video frame');
     await studio.waitForFunction(id => document.querySelector(`[data-phone-id="${id}"] .status`).textContent === 'Connected · receiving video', ids[0]);
     assert.equal(await receivers[0].locator('#offline').isVisible(), false);
     assert.ok(await studio.locator(`[data-phone-id="${ids[1]}"] video`).evaluate(video => video.currentTime) > stableBefore);

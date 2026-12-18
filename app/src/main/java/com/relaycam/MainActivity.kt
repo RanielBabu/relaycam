@@ -211,7 +211,8 @@ class MainActivity : Activity() {
 
     private fun handleSignal(message: JSONObject) {
         val type = message.optString("type")
-        if (type == "video-received" && message.optString("viewer") == "obs") {
+        if (type == "video-received" && message.optString("viewer") == "obs" &&
+            message.optInt("width") > 0 && message.optInt("height") > 0 && message.optDouble("mediaTime", -1.0) >= 0.0) {
             runOnUiThread {
                 retryCount = 0
                 retryWindowStartedAt = 0L

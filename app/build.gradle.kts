@@ -23,4 +23,5 @@ android {
 dependencies {
     implementation("io.getstream:stream-webrtc-android:1.3.9")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    testImplementation("junit:junit:4.13.2")
 }

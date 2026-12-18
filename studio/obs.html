@@ -17,7 +17,15 @@
     let peer;
     video.addEventListener('playing', () => {
       offline.hidden = true;
-      if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'video-received', viewer: 'obs' }));
+      if (video.requestVideoFrameCallback) {
+        video.requestVideoFrameCallback((_now, frame) => {
+          if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({
+            type: 'video-received', viewer: 'obs', width: frame.width, height: frame.height, mediaTime: frame.mediaTime
+          }));
+        });
+      } else if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'video-received', viewer: 'obs', width: video.videoWidth, height: video.videoHeight, mediaTime: video.currentTime }));
+      }
     });
     video.addEventListener('waiting', () => { if (video.srcObject) { offline.hidden = false; offline.textContent = 'RelayCam · waiting for fresh video'; } });
     ws.onmessage = async event => {

@@ -70,7 +70,15 @@ sockets.on('connection', (socket, req) => {
       return;
     }
     if (message.type === 'video-received') {
-      if (['studio', 'obs'].includes(role)) relay('phone', id, { type: 'video-received', viewer: role, id });
+      if (['studio', 'obs'].includes(role)) {
+        const receipt = { type: 'video-received', viewer: role, id };
+        if (role === 'obs' && Number.isFinite(message.width) && Number.isFinite(message.height) && Number.isFinite(message.mediaTime)) {
+          receipt.width = message.width;
+          receipt.height = message.height;
+          receipt.mediaTime = message.mediaTime;
+        }
+        relay('phone', id, receipt);
+      }
       return;
     }
     if (message.type === 'stop') {

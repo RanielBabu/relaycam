@@ -82,20 +82,32 @@ class ObsTallyClient(
             val activeSource = sourceName
             request("GetSourceActive", JSONObject().put("sourceName", activeSource)) { active ->
                 if (active == null) { onTally("Unknown"); return@request }
-                if (active.optBoolean("videoActive")) { onTally("Program"); return@request }
-                if (studio?.optBoolean("studioModeEnabled") != true) { onTally("Idle"); return@request }
+                if (active.optBoolean("videoActive")) {
+                    onTally(ObsTallyState.resolve(videoActive = true, studioModeEnabled = true, sourceEnabledInPreview = null))
+                    return@request
+                }
+                if (studio?.optBoolean("studioModeEnabled") != true) {
+                    onTally(ObsTallyState.resolve(videoActive = false, studioModeEnabled = false, sourceEnabledInPreview = null))
+                    return@request
+                }
                 request("GetCurrentPreviewScene") { scene ->
                     val sceneName = scene?.optJSONObject("currentPreviewScene")?.optString("sceneName")
-                    if (sceneName.isNullOrBlank()) { onTally("Unknown"); return@request }
+                    if (sceneName.isNullOrBlank()) {
+                        onTally(ObsTallyState.resolve(videoActive = false, studioModeEnabled = true, sourceEnabledInPreview = null))
+                        return@request
+                    }
                     request("GetSceneItemList", JSONObject().put("sceneName", sceneName)) { items ->
-                        if (items == null) { onTally("Unknown"); return@request }
+                        if (items == null) {
+                            onTally(ObsTallyState.resolve(videoActive = false, studioModeEnabled = true, sourceEnabledInPreview = null))
+                            return@request
+                        }
                         val found = items.optJSONArray("sceneItems")
                         var enabled = false
                         if (found != null) for (i in 0 until found.length()) {
                             val item = found.optJSONObject(i) ?: continue
                             if (item.optString("sourceName") == activeSource && item.optBoolean("sceneItemEnabled")) enabled = true
                         }
-                        onTally(if (enabled) "Preview" else "Idle")
+                        onTally(ObsTallyState.resolve(videoActive = false, studioModeEnabled = true, sourceEnabledInPreview = enabled))
                     }
                 }
             }

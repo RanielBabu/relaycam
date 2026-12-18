@@ -36,6 +36,7 @@ class MainActivity : Activity() {
     private val http = OkHttpClient()
     private val peers = ConcurrentHashMap<String, PeerConnection>()
     private lateinit var status: TextView
+    private lateinit var tally: TextView
     private lateinit var address: EditText
     private lateinit var phoneId: EditText
     private lateinit var preview: SurfaceViewRenderer
@@ -48,6 +49,7 @@ class MainActivity : Activity() {
     private var egl: EglBase? = null
     private var textureHelper: SurfaceTextureHelper? = null
     private var started = false
+    private var tallyClient: ObsTallyClient? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -55,10 +57,12 @@ class MainActivity : Activity() {
         address = EditText(this).apply { hint = "Studio address (e.g. 192.168.1.20:8080)"; setSingleLine() }
         phoneId = EditText(this).apply { setText("phone-1"); hint = "Phone ID"; setSingleLine() }
         status = TextView(this).apply { text = "Offline"; textSize = 18f; gravity = Gravity.CENTER_VERTICAL }
+        tally = TextView(this).apply { text = "Tally: Unknown"; textSize = 18f; gravity = Gravity.CENTER_VERTICAL }
         preview = SurfaceViewRenderer(this)
         layout.addView(address, ViewGroup.LayoutParams(-1, -2))
         layout.addView(phoneId, ViewGroup.LayoutParams(-1, -2))
         layout.addView(status, ViewGroup.LayoutParams(-1, 56))
+        layout.addView(tally, ViewGroup.LayoutParams(-1, 48))
         layout.addView(preview, LinearLayout.LayoutParams(-1, 0, 1f))
         layout.addView(Button(this).apply { text = "Start feed"; setOnClickListener { if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) startFeed() else requestPermissions(arrayOf(Manifest.permission.CAMERA), 1) } }, ViewGroup.LayoutParams(-1, -2))
         layout.addView(Button(this).apply { text = "Stop feed"; setOnClickListener { stopFeed() } }, ViewGroup.LayoutParams(-1, -2))
@@ -163,6 +167,12 @@ class MainActivity : Activity() {
 
     private fun handleSignal(message: JSONObject) {
         val type = message.optString("type")
+        if (type == "obs-config") {
+            tallyClient?.disconnect()
+            tallyClient = ObsTallyClient(http) { state -> runOnUiThread { tally.text = "Tally: $state" } }
+            tallyClient?.connect(message.getString("address"), message.optString("password"), message.getString("sourceName"))
+            return
+        }
         if (type == "video-metadata-request") {
             val metadata = capturer?.videoMetadata() ?: return
             val sender = peers["studio"] ?: peers.values.firstOrNull()
@@ -244,6 +254,7 @@ class MainActivity : Activity() {
         stopMedia()
         socket?.close(1000, "feed stopped")
         socket = null
+        tallyClient?.disconnect(); tallyClient = null
         runOnUiThread { status.text = "Offline · feed stopped" }
     }
 
@@ -260,5 +271,5 @@ class MainActivity : Activity() {
         egl?.release(); egl = null
     }
 
-    override fun onDestroy() { stopFeed(); super.onDestroy() }
+    override fun onDestroy() { stopFeed(); tallyClient?.disconnect(); super.onDestroy() }
 }

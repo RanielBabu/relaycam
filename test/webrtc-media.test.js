@@ -398,3 +398,27 @@ test('synthetic browser video reaches Studio and OBS over WebRTC', async () => {
     await Promise.all([studio.close(), obs.close(), phone.close()]);
   }
 });
+
+test('Studio provisions OBS connection details and a stable source for each phone', async () => {
+  const studio = await browser.newPage();
+  const id = `tally-${Date.now()}`;
+  const phone = new WebSocket(`${base.replace('http', 'ws')}/?role=phone&id=${id}`);
+  const received = [];
+  phone.on('message', raw => received.push(JSON.parse(raw.toString())));
+  try {
+    await once(phone, 'open');
+    await studio.goto(base);
+    await studio.locator('#obsAddress').fill('ws://192.168.1.9:4455');
+    await studio.locator('#obsPassword').fill('secret');
+    await studio.locator('#phoneId').fill(id);
+    await studio.locator('#addFeed').click();
+    await studio.locator(`[data-phone-id="${id}"] [aria-label="OBS source for ${id}"]`).fill('RelayCam tally-1');
+    await studio.locator('#saveObsSettings').click();
+    await studio.locator(`[data-phone-id="${id}"] [aria-label="Send OBS settings to phone ${id}"]`).click();
+    await studio.waitForTimeout(50);
+    assert.deepEqual(received.find(message => message.type === 'obs-config'), {
+      type: 'obs-config', id, address: 'ws://192.168.1.9:4455', password: 'secret', sourceName: 'RelayCam tally-1'
+    });
+    assert.equal(await studio.evaluate(() => localStorage.getItem('relaycam.obs.address')), 'ws://192.168.1.9:4455');
+  } finally { phone.close(); await studio.close(); }
+});

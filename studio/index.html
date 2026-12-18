@@ -138,7 +138,7 @@
       controls.append(capability, cameraSelect, profileSelect, metrics, zoom, focusActions, manualFocus, unavailable, result);
       card.append(header, status, preview, focusToggle, obsLabel, controls);
       feedList.append(card);
-      const feed = { card, status, target, video, peaking, focusWarning, focusToggle, peakingEnabled: false, lastPeakingAt: 0, lastPeakingVideoTime: -1, peakingSource: document.createElement('canvas'), socket: null, peer: null, capability, cameraSelect, profileSelect, metrics, zoomRange, zoomValue, autofocus, focusLock, focusRange, focusValue, result, cameraCapabilities: [], selectedCamera: null, pending: new Map(), unavailable };
+      const feed = { card, status, target, video, peaking, focusWarning, focusToggle, peakingEnabled: false, lastPeakingAt: 0, lastPeakingStartedAt: 0, lastPeakingVideoTime: -1, peakingSource: document.createElement('canvas'), socket: null, peer: null, capability, cameraSelect, profileSelect, metrics, zoomRange, zoomValue, autofocus, focusLock, focusRange, focusValue, result, cameraCapabilities: [], selectedCamera: null, pending: new Map(), unavailable };
       feeds.set(id, feed);
       focusToggle.addEventListener('click', () => {
         feed.peakingEnabled = !feed.peakingEnabled;
@@ -185,6 +185,8 @@
       const width = Math.min(320, feed.video.videoWidth);
       const height = Math.max(1, Math.round(width * feed.video.videoHeight / feed.video.videoWidth));
       const started = performance.now();
+      const frameInterval = feed.lastPeakingStartedAt ? started - feed.lastPeakingStartedAt : 0;
+      feed.lastPeakingStartedAt = started;
       source.width = canvas.width = width;
       source.height = canvas.height = height;
       const sourceContext = source.getContext('2d', { willReadFrequently: true });
@@ -200,7 +202,7 @@
         overlay.data[i] = 45; overlay.data[i + 1] = 255; overlay.data[i + 2] = 80; overlay.data[i + 3] = 220;
         edgePixels++;
       }
-      if (performance.now() - started > 40) {
+      if (frameInterval > 0 && performance.now() - started >= frameInterval) {
         feed.peakingEnabled = false;
         feed.focusToggle.setAttribute('aria-pressed', 'false');
         feed.focusToggle.textContent = 'Enable focus peaking';

@@ -21,6 +21,7 @@ class FocusPeakingOverlayView(context: Context) : View(context), VideoSink {
     @Volatile private var enabled = false
     @Volatile private var edgeBitmap: Bitmap? = null
     @Volatile private var lastFrameAt = 0L
+    @Volatile private var lastFrameTimestampNs = 0L
     @Volatile private var warning: String? = null
     private val destination = Rect()
 
@@ -41,6 +42,8 @@ class FocusPeakingOverlayView(context: Context) : View(context), VideoSink {
     override fun onFrame(frame: VideoFrame) {
         if (!enabled) return
         val start = SystemClock.elapsedRealtime()
+        val frameIntervalMs = if (lastFrameTimestampNs == 0L) 0L else (frame.timestampNs - lastFrameTimestampNs) / 1_000_000
+        lastFrameTimestampNs = frame.timestampNs
         val buffer = frame.buffer.toI420() ?: return
         try {
             val width = min(320, buffer.width)
@@ -60,7 +63,7 @@ class FocusPeakingOverlayView(context: Context) : View(context), VideoSink {
                 if (abs(center - right) + abs(center - below) >= 38) pixels[y * width + x] = Color.argb(225, 45, 255, 80)
             }
             val elapsed = SystemClock.elapsedRealtime() - start
-            if (elapsed > 40) {
+            if (frameIntervalMs > 0 && elapsed >= frameIntervalMs) {
                 edgeBitmap = null
                 warning = "Focus peaking paused: preview processing is too slow."
                 lastFrameAt = SystemClock.elapsedRealtime()

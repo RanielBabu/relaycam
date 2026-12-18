@@ -419,6 +419,7 @@
           const pending = feed.pending.get(message.commandId);
           feed.pending.delete(message.commandId);
           if (!pending) return;
+          const formatApplied = value => value !== null && typeof value === 'object' ? JSON.stringify(value) : value;
           if (message.status === 'failed') {
             feed.result.textContent = `${message.control} failed: ${message.reason}`;
             if (message.control === 'camera' && feed.selectedCamera) feed.cameraSelect.value = feed.selectedCamera;
@@ -433,7 +434,7 @@
             );
             feed.result.textContent = message.confirmed
               ? `${message.control} ${adjusted ? `adjusted · applied ${typeof message.applied === 'object' ? JSON.stringify(message.applied) : message.applied}` : `applied · ${message.applied === undefined ? 'confirmed' : typeof message.applied === 'object' ? JSON.stringify(message.applied) : message.applied}`}`
-              : `${message.control} accepted · applied value unconfirmed${message.applied !== undefined ? ` · reported ${message.applied}` : ''}`;
+              : `${message.control} accepted · applied value unconfirmed${message.applied !== undefined ? ` · reported ${formatApplied(message.applied)}` : ''}`;
             if (message.control === 'camera') feed.selectedCamera = message.applied;
             if (message.control === 'profile' && message.applied) {
               feed.activeProfile = message.applied;

@@ -142,7 +142,12 @@ test('camera controls report capabilities and send commands only to the Target p
           { id: 'front-0', facing: 'front', focalLengthsMm: [2.8], physicalLenses: [], physicalLensSelectionAvailable: false, autofocus: false, focusLock: false, manualFocus: false, minFocusDistanceDiopters: 0, tapToFocus: false, zoom: { available: false, min: 1, max: 1, type: 'sensor' } }
         ]
       }));
-      if (message.type === 'camera-command') socket.send(JSON.stringify({ type: 'camera-result', commandId: message.commandId, control: message.control, status: 'applied', applied: message.value ?? 'focused', confirmed: true }));
+      if (message.type === 'camera-command') socket.send(JSON.stringify({
+        type: 'camera-result', commandId: message.commandId, control: message.control,
+        status: message.control === 'tap-focus' ? 'accepted' : 'applied',
+        applied: message.control === 'tap-focus' ? { x: 0.5, y: 0.5, state: 'focused' } : message.value ?? 'focused',
+        confirmed: message.control !== 'tap-focus'
+      }));
     });
     await once(socket, 'open');
     socket.send(JSON.stringify({ type: 'camera-capabilities', selectedCamera: 'back-0', cameras: [
@@ -186,6 +191,11 @@ test('camera controls report capabilities and send commands only to the Target p
     await second.locator('.camera-result').waitFor({ state: 'visible' });
     await studio.waitForFunction(id => /applied/.test(document.querySelector(`[data-phone-id="${id}"] .camera-result`).textContent), ids[1]);
     assert.match(await second.locator('.camera-result').textContent(), /applied/);
+    await second.locator('video').click({ position: { x: 20, y: 20 } });
+    assert.equal((await waitMessage(ids[1], 'camera-command')).control, 'tap-focus');
+    await studio.waitForFunction(id => /tap-focus accepted.*reported/.test(document.querySelector(`[data-phone-id="${id}"] .camera-result`).textContent), ids[1]);
+    assert.match(await second.locator('.camera-result').textContent(), /reported \{"x":0\.5,"y":0\.5,"state":"focused"\}/);
+    assert.doesNotMatch(await second.locator('.camera-result').textContent(), /\[object Object\]/);
   } finally {
     await studio.close();
     phones.forEach(phone => phone.close());

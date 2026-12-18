@@ -161,6 +161,9 @@ test('camera controls report capabilities and send commands only to the Target p
     assert.equal(await second.locator('[aria-label^="Select camera"]').isEnabled(), false);
     await first.locator('[aria-label^="Select camera"]').selectOption('front-0');
     assert.equal((await waitMessage(ids[0], 'camera-command')).control, 'camera');
+    await studio.waitForFunction(id => /camera applied/.test(document.querySelector(`[data-phone-id="${id}"] .camera-result`).textContent), ids[0]);
+    assert.match(await first.locator('.camera-result').textContent(), /camera applied · front-0/);
+    assert.doesNotMatch(await first.locator('.camera-result').textContent(), /adjusted/);
     assert.equal(received.get(ids[1]).some(message => message.type === 'camera-command'), false);
     await second.locator('button[aria-pressed="false"]').click();
     assert.equal(await second.locator('[aria-label^="Select camera"]').isEnabled(), true);

@@ -180,6 +180,8 @@ class NativeCameraCapturer(private val context: Context) : VideoCapturer {
                             }
                             set(CaptureRequest.CONTROL_AF_MODE, afMode)
                             applyZoom(this, characteristics, zoomRatio)
+                            set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                            set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
                         }
                         updateRepeating { result ->
                             if (result != null && !captureStarted) {
@@ -234,6 +236,10 @@ class NativeCameraCapturer(private val context: Context) : VideoCapturer {
             val zoomRange = c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
             val maxZoom = zoomRange?.upper ?: (c.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f)
             val afModes = c.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: intArrayOf()
+            val sensitivityRange = c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+            val exposureRange = c.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+            val aeModes = c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES) ?: intArrayOf()
+            val awbModes = c.get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES) ?: intArrayOf()
             val profiles = JSONArray().apply { supportedProfiles(id).forEach { put(it) } }
             cameras.put(JSONObject()
                 .put("id", id)
@@ -247,6 +253,19 @@ class NativeCameraCapturer(private val context: Context) : VideoCapturer {
                 .put("manualFocus", minFocus > 0f)
                 .put("minFocusDistanceDiopters", minFocus)
                 .put("tapToFocus", (c.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0) > 0)
+                .put("exposure", JSONObject()
+                    .put("available", sensitivityRange != null && exposureRange != null && CaptureRequest.CONTROL_AE_MODE_OFF in aeModes)
+                    .put("auto", CaptureRequest.CONTROL_AE_MODE_ON in aeModes)
+                    .put("isoMin", sensitivityRange?.lower ?: JSONObject.NULL)
+                    .put("isoMax", sensitivityRange?.upper ?: JSONObject.NULL)
+                    .put("exposureTimeMinNs", exposureRange?.lower ?: JSONObject.NULL)
+                    .put("exposureTimeMaxNs", exposureRange?.upper ?: JSONObject.NULL)
+                    .put("manual", sensitivityRange != null && exposureRange != null && CaptureRequest.CONTROL_AE_MODE_OFF in aeModes))
+                .put("whiteBalance", JSONObject()
+                    .put("auto", CaptureRequest.CONTROL_AWB_MODE_AUTO in awbModes)
+                    .put("manual", CaptureRequest.CONTROL_AWB_MODE_OFF in awbModes)
+                    .put("temperatureMin", if (CaptureRequest.CONTROL_AWB_MODE_OFF in awbModes) 2000 else JSONObject.NULL)
+                    .put("temperatureMax", if (CaptureRequest.CONTROL_AWB_MODE_OFF in awbModes) 9000 else JSONObject.NULL))
                 .put("profiles", profiles)
                 .put("activeProfile", "${width}x${height}@$fps"))
         }
@@ -284,6 +303,65 @@ class NativeCameraCapturer(private val context: Context) : VideoCapturer {
                     if (active == null || crop.width() == 0) null else active.width().toFloat() / crop.width()
                 }
             callback(Result("applied", reported ?: actual, reported != null))
+        }
+        null
+    }
+
+    fun setAutomaticExposure(callback: (Result) -> Unit) = withCamera(callback) { characteristics ->
+        val modes = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES) ?: intArrayOf()
+        if (CaptureRequest.CONTROL_AE_MODE_ON !in modes) return@withCamera Result("failed", reason = "Automatic exposure is unsupported")
+        requestBuilder!!.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+        requestBuilder!!.set(CaptureRequest.SENSOR_SENSITIVITY, null)
+        requestBuilder!!.set(CaptureRequest.SENSOR_EXPOSURE_TIME, null)
+        updateRepeating { result -> callback(Result("applied", "auto", result?.get(CaptureResult.CONTROL_AE_MODE) == CaptureResult.CONTROL_AE_MODE_ON)) }
+        null
+    }
+
+    fun setManualExposure(iso: Int, exposureTimeNs: Long, callback: (Result) -> Unit) = withCamera(callback) { characteristics ->
+        val isoRange = characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+        val timeRange = characteristics.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+        val modes = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES) ?: intArrayOf()
+        if (isoRange == null || timeRange == null || CaptureRequest.CONTROL_AE_MODE_OFF !in modes)
+            return@withCamera Result("failed", reason = "Manual exposure is unsupported")
+        if (iso <= 0 || exposureTimeNs <= 0) return@withCamera Result("failed", reason = "ISO and exposure time must be positive")
+        val actualIso = iso.coerceIn(isoRange.lower, isoRange.upper)
+        val actualTime = exposureTimeNs.coerceIn(timeRange.lower, timeRange.upper)
+        requestBuilder!!.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+        requestBuilder!!.set(CaptureRequest.SENSOR_SENSITIVITY, actualIso)
+        requestBuilder!!.set(CaptureRequest.SENSOR_EXPOSURE_TIME, actualTime)
+        updateRepeating { result ->
+            val appliedIso = result?.get(CaptureResult.SENSOR_SENSITIVITY)
+            val appliedTime = result?.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+            val confirmed = appliedIso != null && appliedTime != null
+            val applied = if (confirmed) JSONObject().put("iso", appliedIso).put("exposureTimeNs", appliedTime) else null
+            callback(Result("applied", applied, confirmed))
+        }
+        null
+    }
+
+    fun setAutomaticWhiteBalance(callback: (Result) -> Unit) = withCamera(callback) { characteristics ->
+        val modes = characteristics.get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES) ?: intArrayOf()
+        if (CaptureRequest.CONTROL_AWB_MODE_AUTO !in modes) return@withCamera Result("failed", reason = "Automatic white balance is unsupported")
+        requestBuilder!!.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+        requestBuilder!!.set(CaptureRequest.COLOR_CORRECTION_GAINS, null)
+        requestBuilder!!.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_FAST)
+        updateRepeating { result -> callback(Result("applied", "auto", result?.get(CaptureResult.CONTROL_AWB_MODE) == CaptureResult.CONTROL_AWB_MODE_AUTO)) }
+        null
+    }
+
+    fun setManualWhiteBalance(temperature: Int, callback: (Result) -> Unit) = withCamera(callback) { characteristics ->
+        val modes = characteristics.get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES) ?: intArrayOf()
+        if (CaptureRequest.CONTROL_AWB_MODE_OFF !in modes) return@withCamera Result("failed", reason = "Manual white balance is unsupported")
+        if (temperature !in 2000..9000) return@withCamera Result("failed", reason = "White balance temperature must be between 2000 and 9000 K")
+        val red = (temperature / 6500f).coerceIn(0.5f, 2.5f)
+        val blue = (6500f / temperature).coerceIn(0.5f, 2.5f)
+        val gains = android.hardware.camera2.params.RggbChannelVector(red, 1f, 1f, blue)
+        requestBuilder!!.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF)
+        requestBuilder!!.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
+        requestBuilder!!.set(CaptureRequest.COLOR_CORRECTION_GAINS, gains)
+        updateRepeating { result ->
+            val applied = result?.get(CaptureResult.COLOR_CORRECTION_GAINS)
+            callback(Result("applied", applied?.let { JSONObject().put("red", it.red).put("greenEven", it.greenEven).put("greenOdd", it.greenOdd).put("blue", it.blue) }, applied != null))
         }
         null
     }
@@ -431,14 +509,6 @@ class NativeCameraCapturer(private val context: Context) : VideoCapturer {
             try { done.await(2, java.util.concurrent.TimeUnit.SECONDS) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
             thread?.quitSafely(); thread = null; handler = null
         }
-    }
-
-    override fun changeCaptureFormat(width: Int, height: Int, framerate: Int) {
-        if (this.width == width && this.height == height && fps == framerate) return
-        val id = cameraId ?: return
-        this.width = width; this.height = height; fps = framerate
-        val currentHandler = handler ?: return
-        currentHandler.post { session?.close(); camera?.close(); session = null; camera = null; openCamera(id) }
     }
 
     override fun dispose() { stopCapture(); textureHelper?.stopListening(); textureHelper = null; observer = null }

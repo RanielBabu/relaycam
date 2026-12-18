@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
+import android.widget.FrameLayout
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.EditText
@@ -48,6 +49,7 @@ class MainActivity : Activity() {
     private lateinit var address: EditText
     private lateinit var phoneId: EditText
     private lateinit var preview: SurfaceViewRenderer
+    private lateinit var peakingOverlay: FocusPeakingOverlayView
     private var socket: WebSocket? = null
     private var factory: PeerConnectionFactory? = null
     private var capturer: NativeCameraCapturer? = null
@@ -78,12 +80,24 @@ class MainActivity : Activity() {
         reconnectStatus = TextView(this).apply { text = ""; textSize = 14f; gravity = Gravity.CENTER_VERTICAL }
         tally = TextView(this).apply { text = "Tally: Unknown"; textSize = 18f; gravity = Gravity.CENTER_VERTICAL }
         preview = SurfaceViewRenderer(this)
+        val previewFrame = FrameLayout(this)
+        peakingOverlay = FocusPeakingOverlayView(this)
+        previewFrame.addView(preview, FrameLayout.LayoutParams(-1, -1))
+        previewFrame.addView(peakingOverlay, FrameLayout.LayoutParams(-1, -1))
         layout.addView(address, ViewGroup.LayoutParams(-1, -2))
         layout.addView(phoneId, ViewGroup.LayoutParams(-1, -2))
         layout.addView(status, ViewGroup.LayoutParams(-1, 56))
         layout.addView(reconnectStatus, ViewGroup.LayoutParams(-1, 36))
         layout.addView(tally, ViewGroup.LayoutParams(-1, 48))
-        layout.addView(preview, LinearLayout.LayoutParams(-1, 0, 1f))
+        layout.addView(previewFrame, LinearLayout.LayoutParams(-1, 0, 1f))
+        layout.addView(Button(this).apply {
+            text = "Enable focus peaking"
+            setOnClickListener {
+                val enabled = peakingOverlay.toggle()
+                text = if (enabled) "Disable focus peaking" else "Enable focus peaking"
+                contentDescription = text
+            }
+        }, ViewGroup.LayoutParams(-1, -2))
         layout.addView(Button(this).apply { text = "Start feed"; setOnClickListener { if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) startFeed() else requestPermissions(arrayOf(Manifest.permission.CAMERA), 1) } }, ViewGroup.LayoutParams(-1, -2))
         layout.addView(Button(this).apply { text = "Stop feed"; setOnClickListener { stopFeed() } }, ViewGroup.LayoutParams(-1, -2))
         layout.addView(Button(this).apply { text = "Retry feed"; setOnClickListener { manualRetry() } }, ViewGroup.LayoutParams(-1, -2))
@@ -129,7 +143,7 @@ class MainActivity : Activity() {
             videoSource = source
             capturer!!.initialize(textureHelper!!, this, source.capturerObserver)
             capturer!!.startCapture(1280, 720, 30)
-            videoTrack = factory!!.createVideoTrack("relaycam-video", source).also { it.addSink(preview) }
+            videoTrack = factory!!.createVideoTrack("relaycam-video", source).also { it.addSink(preview); it.addSink(peakingOverlay) }
             socket = http.newWebSocket(Request.Builder().url("ws://$host/?role=phone&id=$id").build(), object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     sendCameraCapabilities()
@@ -423,7 +437,7 @@ class MainActivity : Activity() {
         try { capturer?.stopCapture() } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
         capturer?.dispose(); capturer = null
         selectedCamera = null
-        videoTrack?.dispose(); videoTrack = null
+        videoTrack?.removeSink(peakingOverlay); videoTrack?.dispose(); videoTrack = null
         videoSource?.dispose(); videoSource = null
         textureHelper?.dispose(); textureHelper = null
         factory?.dispose(); factory = null

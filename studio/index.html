@@ -358,7 +358,10 @@
         feed.peer?.close();
         feed.peer = null;
       });
-      feed.video.addEventListener('playing', () => { feed.status.textContent = 'Connected · receiving video'; });
+      feed.video.addEventListener('playing', () => {
+        feed.status.textContent = 'Connected · receiving video';
+        if (feed.socket?.readyState === WebSocket.OPEN) feed.socket.send(JSON.stringify({ type: 'video-received', viewer: 'studio' }));
+      });
       feed.video.addEventListener('waiting', () => {
         if (feed.video.srcObject) feed.status.textContent = 'Connected · waiting for video';
       });
@@ -485,7 +488,7 @@
           feed.peer = peer;
           peer.addEventListener('track', event => {
             feed.video.srcObject = event.streams[0];
-            feed.status.textContent = 'Connected · waiting for video';
+            feed.status.textContent = 'Reconnecting · waiting for fresh video';
             const reportReceived = () => {
               const received = { width: feed.video.videoWidth, height: feed.video.videoHeight, fps: null };
               feed.receivedMetadata = received;

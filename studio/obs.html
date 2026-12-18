@@ -1,1 +1,53 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>RelayCam OBS source</title><style>html,body,video{margin:0;width:100%;height:100%;background:#000}video{object-fit:contain}.offline{position:fixed;inset:0;display:grid;place-items:center;color:white;font:20px system-ui;background:#111827}#offline[hidden]{display:none}</style></head><body><video id="feed" autoplay playsinline></video><div id="offline">RelayCam · waiting for phone</div><script>const id=new URLSearchParams(location.search).get('id')||'phone-1', video=document.querySelector('#feed'), offline=document.querySelector('#offline'), ws=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/?role=obs&id=${encodeURIComponent(id)}`);let pc;ws.onmessage=async e=>{const m=JSON.parse(e.data);if(m.type==='phone-state'){offline.hidden=m.state==='connected';if(m.state==='offline'){video.srcObject=null}return}if(m.type==='offer'){pc=new RTCPeerConnection({iceServers:[]});pc.ontrack=e=>{video.srcObject=e.streams[0];offline.hidden=true};pc.onicecandidate=e=>e.candidate&&ws.send(JSON.stringify({type:'ice',candidate:e.candidate,viewer:'obs'}));await pc.setRemoteDescription(m);const answer=await pc.createAnswer();await pc.setLocalDescription(answer);ws.send(JSON.stringify({type:'answer',sdp:answer.sdp,viewer:'obs'}))}if(m.type==='ice'&&pc)await pc.addIceCandidate(m.candidate)};</script></body></html>
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>RelayCam OBS source</title>
+  <style>html,body,video{margin:0;width:100%;height:100%;background:#000}video{object-fit:contain}.offline{position:fixed;inset:0;display:grid;place-items:center;color:white;font:20px system-ui;background:#111827}#offline[hidden]{display:none}</style>
+</head>
+<body>
+  <video id="feed" autoplay playsinline></video>
+  <div id="offline" class="offline">RelayCam · waiting for phone</div>
+  <script>
+    const id = new URLSearchParams(location.search).get('id') || 'phone-1';
+    const video = document.querySelector('#feed');
+    const offline = document.querySelector('#offline');
+    const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/?role=obs&id=${encodeURIComponent(id)}`);
+    let peer;
+    video.addEventListener('playing', () => {
+      offline.hidden = true;
+      if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'video-received', viewer: 'obs' }));
+    });
+    video.addEventListener('waiting', () => { if (video.srcObject) { offline.hidden = false; offline.textContent = 'RelayCam · waiting for fresh video'; } });
+    ws.onmessage = async event => {
+      const message = JSON.parse(event.data);
+      if (message.type === 'phone-state') {
+        if (message.state === 'offline') {
+          video.srcObject = null;
+          offline.hidden = false;
+          offline.textContent = 'RelayCam · phone feed offline';
+          peer?.close();
+          peer = null;
+        }
+        return;
+      }
+      if (message.type === 'offer') {
+        peer?.close();
+        peer = new RTCPeerConnection({ iceServers: [] });
+        peer.addEventListener('track', event => {
+          video.srcObject = event.streams[0];
+          offline.hidden = false;
+          offline.textContent = 'RelayCam · waiting for fresh video';
+        });
+        peer.addEventListener('icecandidate', event => event.candidate && ws.send(JSON.stringify({ type: 'ice', candidate: event.candidate, viewer: 'obs' })));
+        await peer.setRemoteDescription(message);
+        const answer = await peer.createAnswer();
+        await peer.setLocalDescription(answer);
+        ws.send(JSON.stringify({ type: 'answer', sdp: answer.sdp, viewer: 'obs' }));
+      }
+      if (message.type === 'ice' && peer) await peer.addIceCandidate(message.candidate);
+    };
+  </script>
+</body>
+</html>

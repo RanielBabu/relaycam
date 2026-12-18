@@ -399,6 +399,79 @@ test('synthetic browser video reaches Studio and OBS over WebRTC', async () => {
   }
 });
 
+test('an interrupted phone feed stays identifiable and recovers without stopping another feed', async () => {
+  const ids = [`recover-a-${Date.now()}`, `recover-b-${Date.now()}`];
+  const studio = await browser.newPage();
+  const phones = [];
+  const receivers = [];
+  async function startPhone(id, color) {
+    const phone = await browser.newPage();
+    phones.push(phone);
+    await phone.goto(base);
+    await phone.evaluate(async ({ id, color }) => {
+      const socket = new WebSocket(`${location.origin.replace('http', 'ws')}/?role=phone&id=${id}`);
+      const peers = new Map();
+      window.videoReceipts = [];
+      const canvas = document.createElement('canvas');
+      canvas.width = 160;
+      canvas.height = 90;
+      const context = canvas.getContext('2d');
+      window.frameTimer = setInterval(() => { context.fillStyle = color; context.fillRect(0, 0, 160, 90); }, 50);
+      const track = canvas.captureStream(20).getVideoTracks()[0];
+      socket.onmessage = async ({ data }) => {
+        const message = JSON.parse(data);
+        if (message.type === 'viewer-ready') {
+          peers.get(message.viewer)?.close();
+          const peer = new RTCPeerConnection({ iceServers: [] });
+          peers.set(message.viewer, peer);
+          peer.addTrack(track, new MediaStream([track]));
+          peer.onicecandidate = ({ candidate }) => candidate && socket.send(JSON.stringify({ type: 'ice', viewer: message.viewer, candidate }));
+          const offer = await peer.createOffer();
+          await peer.setLocalDescription(offer);
+          socket.send(JSON.stringify({ type: 'offer', viewer: message.viewer, sdp: offer.sdp }));
+        } else if (message.type === 'answer') await peers.get(message.viewer)?.setRemoteDescription(message);
+        else if (message.type === 'ice') await peers.get(message.viewer)?.addIceCandidate(message.candidate);
+        else if (message.type === 'video-received') window.videoReceipts.push(message.viewer);
+      };
+      window.testMedia = { socket, peers };
+      await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject; });
+    }, { id, color });
+    return phone;
+  }
+  try {
+    await studio.goto(base);
+    for (const [index, id] of ids.entries()) {
+      await studio.locator('#phoneId').fill(id);
+      await studio.locator('#addFeed').click();
+      await startPhone(id, index ? '#0000ff' : '#ff0000');
+      const obs = await browser.newPage();
+      receivers.push(obs);
+      await obs.goto(`${base}/obs?id=${id}`);
+    }
+    await Promise.all(ids.flatMap((id, index) => [
+      studio.locator(`[data-phone-id="${id}"] video`).waitFor({ state: 'attached' }),
+      receivers[index].waitForFunction(() => document.querySelector('video').videoWidth === 160, null, { timeout: 15000 })
+    ]));
+    await phones[1].waitForFunction(() => window.videoReceipts.includes('obs'));
+    const stableBefore = await studio.locator(`[data-phone-id="${ids[1]}"] video`).evaluate(video => video.currentTime);
+    await phones[0].evaluate(() => window.testMedia.socket.close());
+    await studio.waitForFunction(id => document.querySelector(`[data-phone-id="${id}"] .status`).textContent === 'Offline', ids[0]);
+    assert.equal(await receivers[0].locator('#offline').isVisible(), true);
+    assert.match(await studio.locator(`[data-phone-id="${ids[0]}"] .obs-url`).textContent(), new RegExp(ids[0]));
+    await studio.waitForFunction(({ id, start }) => document.querySelector(`[data-phone-id="${id}"] video`).currentTime > start + 0.5, { id: ids[1], start: stableBefore });
+
+    const recoveredPhone = await startPhone(ids[0], '#ff0000');
+    await receivers[0].waitForFunction(() => document.querySelector('video').videoWidth === 160 && document.querySelector('video').currentTime > 0.5, null, { timeout: 15000 });
+    await recoveredPhone.waitForFunction(() => window.videoReceipts.includes('obs'));
+    await studio.waitForFunction(id => document.querySelector(`[data-phone-id="${id}"] .status`).textContent === 'Connected · receiving video', ids[0]);
+    assert.equal(await receivers[0].locator('#offline').isVisible(), false);
+    assert.ok(await studio.locator(`[data-phone-id="${ids[1]}"] video`).evaluate(video => video.currentTime) > stableBefore);
+  } finally {
+    await Promise.all(phones.map(phone => phone.evaluate(() => { clearInterval(window.frameTimer); window.testMedia?.socket.close(); for (const peer of window.testMedia?.peers.values() ?? []) peer.close(); }).catch(() => {})));
+    await Promise.all([studio.close(), ...phones.map(phone => phone.close()), ...receivers.map(page => page.close())]);
+  }
+});
+
 test('Studio provisions OBS connection details and a stable source for each phone', async () => {
   const studio = await browser.newPage();
   const id = `tally-${Date.now()}`;

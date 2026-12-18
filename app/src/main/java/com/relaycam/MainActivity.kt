@@ -2,8 +2,15 @@ package com.relaycam
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.widget.FrameLayout
 import android.view.ViewGroup
@@ -37,6 +44,7 @@ class MainActivity : Activity() {
     private val http = OkHttpClient()
     private val peers = ConcurrentHashMap<String, PeerConnection>()
     private lateinit var status: TextView
+    private lateinit var reconnectStatus: TextView
     private lateinit var tally: TextView
     private lateinit var address: EditText
     private lateinit var phoneId: EditText
@@ -51,6 +59,16 @@ class MainActivity : Activity() {
     private var egl: EglBase? = null
     private var textureHelper: SurfaceTextureHelper? = null
     private var started = false
+    private var manuallyStopped = false
+    private var appInBackground = false
+    private var recoveryFailed = false
+    private var retryCount = 0
+    private var retryWindowStartedAt = 0L
+    private val retryHandler = Handler(Looper.getMainLooper())
+    private var retryRunnable: Runnable? = null
+    private var reminderRunnable: Runnable? = null
+    private var failureDialog: AlertDialog? = null
+    private val notificationId = 2020
     private var tallyClient: ObsTallyClient? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -59,6 +77,7 @@ class MainActivity : Activity() {
         address = EditText(this).apply { hint = "Studio address (e.g. 192.168.1.20:8080)"; setSingleLine() }
         phoneId = EditText(this).apply { setText("phone-1"); hint = "Phone ID"; setSingleLine() }
         status = TextView(this).apply { text = "Offline"; textSize = 18f; gravity = Gravity.CENTER_VERTICAL }
+        reconnectStatus = TextView(this).apply { text = ""; textSize = 14f; gravity = Gravity.CENTER_VERTICAL }
         tally = TextView(this).apply { text = "Tally: Unknown"; textSize = 18f; gravity = Gravity.CENTER_VERTICAL }
         preview = SurfaceViewRenderer(this)
         val previewFrame = FrameLayout(this)
@@ -68,6 +87,7 @@ class MainActivity : Activity() {
         layout.addView(address, ViewGroup.LayoutParams(-1, -2))
         layout.addView(phoneId, ViewGroup.LayoutParams(-1, -2))
         layout.addView(status, ViewGroup.LayoutParams(-1, 56))
+        layout.addView(reconnectStatus, ViewGroup.LayoutParams(-1, 36))
         layout.addView(tally, ViewGroup.LayoutParams(-1, 48))
         layout.addView(previewFrame, LinearLayout.LayoutParams(-1, 0, 1f))
         layout.addView(Button(this).apply {
@@ -80,11 +100,17 @@ class MainActivity : Activity() {
         }, ViewGroup.LayoutParams(-1, -2))
         layout.addView(Button(this).apply { text = "Start feed"; setOnClickListener { if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) startFeed() else requestPermissions(arrayOf(Manifest.permission.CAMERA), 1) } }, ViewGroup.LayoutParams(-1, -2))
         layout.addView(Button(this).apply { text = "Stop feed"; setOnClickListener { stopFeed() } }, ViewGroup.LayoutParams(-1, -2))
+        layout.addView(Button(this).apply { text = "Retry feed"; setOnClickListener { manualRetry() } }, ViewGroup.LayoutParams(-1, -2))
         setContentView(layout)
+        createNotificationChannel()
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 2)
+        }
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, results)
+        if (requestCode == 2) return
         if (requestCode == 1 && results.firstOrNull() == PackageManager.PERMISSION_GRANTED) startFeed()
         else status.text = "Camera permission denied"
     }
@@ -96,6 +122,10 @@ class MainActivity : Activity() {
         if (host.isBlank() || id.isBlank()) { status.text = "Enter Studio address and phone ID"; return }
         try {
             started = true
+            manuallyStopped = false
+            retryCount = 0
+            retryWindowStartedAt = 0L
+            clearFailureState()
             status.text = "Starting camera…"
             egl = EglBase.create()
             preview.init(egl!!.eglBaseContext, null)
@@ -120,8 +150,8 @@ class MainActivity : Activity() {
                     runOnUiThread { status.text = "Camera on · waiting for receiver" }
                 }
                 override fun onMessage(webSocket: WebSocket, text: String) { handleSignal(JSONObject(text)) }
-                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) { runOnUiThread { status.text = "Offline · ${t.message ?: "connection failed"}" } }
-                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { runOnUiThread { status.text = "Offline" } }
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) { runOnUiThread { if (socket === webSocket) { status.text = "Offline · ${t.message ?: "connection failed"}"; scheduleReconnect() } } }
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { runOnUiThread { if (socket === webSocket && started && !manuallyStopped) { status.text = "Offline"; scheduleReconnect() } } }
             })
         } catch (e: Exception) {
             started = false
@@ -181,6 +211,16 @@ class MainActivity : Activity() {
 
     private fun handleSignal(message: JSONObject) {
         val type = message.optString("type")
+        if (type == "video-received" && message.optString("viewer") == "obs") {
+            runOnUiThread {
+                retryCount = 0
+                retryWindowStartedAt = 0L
+                clearFailureState()
+                reconnectStatus.text = ""
+                status.text = "Connected · receiving fresh video"
+            }
+            return
+        }
         if (type == "obs-config") {
             tallyClient?.disconnect()
             tallyClient = ObsTallyClient(http) { state -> runOnUiThread { tally.text = "Tally: $state" } }
@@ -231,7 +271,7 @@ class MainActivity : Activity() {
             override fun onIceCandidate(candidate: IceCandidate) {
                 socket?.send(JSONObject().put("type", "ice").put("viewer", viewer).put("candidate", JSONObject().put("sdpMid", candidate.sdpMid).put("sdpMLineIndex", candidate.sdpMLineIndex).put("candidate", candidate.sdp)).toString())
             }
-            override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) { runOnUiThread { status.text = when (state) { PeerConnection.IceConnectionState.CONNECTED, PeerConnection.IceConnectionState.COMPLETED -> "Connected · sending to $viewer"; PeerConnection.IceConnectionState.FAILED, PeerConnection.IceConnectionState.CLOSED -> "Offline · receiver $state"; else -> "Connecting · $state" } } }
+            override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) { runOnUiThread { status.text = when (state) { PeerConnection.IceConnectionState.CONNECTED, PeerConnection.IceConnectionState.COMPLETED -> "Connected · sending to $viewer"; PeerConnection.IceConnectionState.FAILED, PeerConnection.IceConnectionState.CLOSED -> { scheduleReconnect(); "Offline · receiver $state" }; PeerConnection.IceConnectionState.DISCONNECTED -> { scheduleReconnect(); "Reconnecting · receiver interrupted" }; else -> "Connecting · $state" } } }
             override fun onSignalingChange(state: PeerConnection.SignalingState) {}
             override fun onIceConnectionReceivingChange(receiving: Boolean) {}
             override fun onIceGatheringChange(state: PeerConnection.IceGatheringState) {}
@@ -263,6 +303,9 @@ class MainActivity : Activity() {
 
     private fun stopFeed() {
         if (!started) return
+        manuallyStopped = true
+        clearFailureState()
+        reconnectStatus.text = ""
         socket?.send(JSONObject().put("type", "stop").toString())
         started = false
         stopMedia()
@@ -271,6 +314,123 @@ class MainActivity : Activity() {
         tallyClient?.disconnect(); tallyClient = null
         runOnUiThread { status.text = "Offline · feed stopped" }
     }
+
+    private fun manualRetry() {
+        manuallyStopped = false
+        if (!started) {
+            startFeed()
+            return
+        }
+        clearFailureState()
+        retryCount = 0
+        retryWindowStartedAt = System.currentTimeMillis()
+        retryHandler.post { reconnectFeed() }
+    }
+
+    private fun scheduleReconnect() {
+        if (!started || manuallyStopped || retryRunnable != null || failureDialog?.isShowing == true) return
+        if (retryWindowStartedAt == 0L) retryWindowStartedAt = System.currentTimeMillis()
+        if (retryCount >= 2 || System.currentTimeMillis() - retryWindowStartedAt >= 60_000) {
+            showRecoveryFailure()
+            return
+        }
+        reconnectStatus.text = "Reconnecting · attempt ${retryCount + 1} of 2"
+        retryRunnable = Runnable {
+            retryRunnable = null
+            if (!started || manuallyStopped) return@Runnable
+            if (System.currentTimeMillis() - retryWindowStartedAt >= 60_000 || retryCount >= 2) {
+                showRecoveryFailure()
+                return@Runnable
+            }
+            retryCount++
+            reconnectFeed()
+        }.also { retryHandler.postDelayed(it, 5_000) }
+    }
+
+    private fun reconnectFeed() {
+        if (!started || manuallyStopped) return
+        reconnectStatus.text = "Reconnecting · attempt $retryCount of 2"
+        val oldSocket = socket
+        socket = null
+        oldSocket?.close(1001, "reconnecting")
+        val host = address.text.toString().trim().removePrefix("http://").removeSuffix("/")
+        val id = phoneId.text.toString().trim()
+        socket = http.newWebSocket(Request.Builder().url("ws://$host/?role=phone&id=$id").build(), object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                sendCameraCapabilities()
+                runOnUiThread { scheduleReconnect() }
+            }
+            override fun onMessage(webSocket: WebSocket, text: String) { handleSignal(JSONObject(text)) }
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) { runOnUiThread { if (socket === webSocket) scheduleReconnect() } }
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { runOnUiThread { if (socket === webSocket && started && !manuallyStopped) scheduleReconnect() } }
+        })
+        peers.values.forEach { it.close() }
+        peers.clear()
+    }
+
+    private fun showRecoveryFailure() {
+        recoveryFailed = true
+        retryRunnable?.let(retryHandler::removeCallbacks)
+        retryRunnable = null
+        reconnectStatus.text = "Feed offline · retry needed"
+        if (appInBackground) showSystemNotification()
+        if (!appInBackground) showFailureDialog()
+        scheduleReminder()
+    }
+
+    private fun showFailureDialog() {
+        if (!recoveryFailed || failureDialog?.isShowing == true) return
+        failureDialog?.dismiss()
+        failureDialog = AlertDialog.Builder(this)
+            .setTitle("Feed connection lost")
+            .setMessage("RelayCam could not restore this phone feed. Retry when the network is available.")
+            .setCancelable(true)
+            .setPositiveButton("Retry") { _, _ -> manualRetry() }
+            .setNegativeButton("Dismiss", null)
+            .create().also { it.show() }
+    }
+
+    private fun scheduleReminder() {
+        if (!started || manuallyStopped || reminderRunnable != null) return
+        reminderRunnable = Runnable {
+            reminderRunnable = null
+            if (!started || manuallyStopped) return@Runnable
+            if (appInBackground) showSystemNotification() else showRecoveryFailure()
+            scheduleReminder()
+        }.also { retryHandler.postDelayed(it, 120_000) }
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            getSystemService(NotificationManager::class.java).createNotificationChannel(
+                NotificationChannel("feed-recovery", "Feed recovery", NotificationManager.IMPORTANCE_HIGH)
+            )
+        }
+    }
+
+    private fun showSystemNotification() {
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 2)
+            return
+        }
+        val intent = PendingIntent.getActivity(this, 0, android.content.Intent(this, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val notification = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) android.app.Notification.Builder(this, "feed-recovery") else @Suppress("DEPRECATION") android.app.Notification.Builder(this)
+        getSystemService(NotificationManager::class.java).notify(notificationId, notification.setSmallIcon(android.R.drawable.stat_notify_error).setContentTitle("RelayCam feed offline").setContentText("Tap to retry phone feed ${phoneId.text}").setContentIntent(intent).setAutoCancel(true).build())
+    }
+
+    private fun clearFailureState() {
+        recoveryFailed = false
+        retryRunnable?.let(retryHandler::removeCallbacks)
+        reminderRunnable?.let(retryHandler::removeCallbacks)
+        retryRunnable = null
+        reminderRunnable = null
+        failureDialog?.dismiss()
+        failureDialog = null
+        getSystemService(NotificationManager::class.java).cancel(notificationId)
+    }
+
+    override fun onStop() { appInBackground = true; super.onStop() }
+    override fun onResume() { super.onResume(); appInBackground = false; if (recoveryFailed) showFailureDialog() }
 
     private fun stopMedia() {
         peers.values.forEach { it.close() }; peers.clear()

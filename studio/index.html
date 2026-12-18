@@ -6,6 +6,7 @@
   <title>RelayCam Studio</title>
   <style>
     :root{color-scheme:dark;font:16px system-ui,sans-serif;background:#111827;color:#f3f4f6}body{margin:0;padding:2rem}main{max-width:1100px;margin:auto}h1{margin-bottom:.3rem}.muted{color:#9ca3af}.add-feed,.feed{padding:1rem;background:#1f2937;border:1px solid #374151;border-radius:12px;margin:1rem 0}.add-feed{display:flex;gap:.6rem;align-items:end;flex-wrap:wrap}label{display:grid;gap:.35rem}input,button{font:inherit;min-block-size:44px;padding:.65rem .8rem;border-radius:8px;border:1px solid #4b5563}button{background:#374151;color:inherit;cursor:pointer}button:hover{background:#4b5563}button[aria-pressed=true]{background:#0f766e;border-color:#2dd4bf}button:focus-visible,input:focus-visible{outline:3px solid #2dd4bf;outline-offset:2px}.feeds{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,440px),1fr));gap:1rem}.feed{margin:0}.feed header{display:flex;justify-content:space-between;gap:1rem;align-items:center}.feed h2{font-size:1.1rem;margin:.2rem 0}.status{color:#fbbf24;min-height:1.5em}video{display:block;width:100%;aspect-ratio:16/9;background:#030712;object-fit:contain}.obs-url{overflow-wrap:anywhere;color:#cbd5e1;font-size:.9rem}.camera-controls{display:grid;gap:.5rem;margin-top:.75rem;padding-top:.75rem;border-top:1px solid #374151}.camera-controls select{max-width:100%;background:#1f2937;color:inherit}.camera-capabilities,.camera-result{margin:0;color:#cbd5e1;font-size:.9rem}.camera-controls fieldset{display:flex;gap:.65rem;align-items:center;flex-wrap:wrap;border:0;padding:0;margin:.25rem 0}.camera-controls label{display:flex;gap:.5rem;align-items:center}.camera-controls input[type=range]{width:min(240px,55vw);accent-color:#2dd4bf}.camera-controls button{min-height:40px}.camera-controls button:disabled,.camera-controls input:disabled{opacity:.5}.empty{color:#9ca3af;padding:1rem 0}
+    .feed-quality{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:.35rem;margin:.65rem 0;color:#cbd5e1;font-size:.9rem}.feed-quality span{padding:.35rem;background:#111827;border-radius:6px}
   </style>
 </head>
 <body>
@@ -62,6 +63,10 @@
       video.autoplay = true;
       video.playsInline = true;
       video.muted = true;
+      const quality = document.createElement('div');
+      quality.className = 'feed-quality';
+      quality.setAttribute('aria-label', `Feed quality for ${id}`);
+      quality.innerHTML = '<span>Latency: Not established</span><span>Resolution: Waiting for video</span><span>Frame rate: Not reported</span><span>Bitrate: Not reported</span><span>Dropped frames: Not reported</span>';
       const obsLabel = document.createElement('p');
       obsLabel.className = 'obs-url';
       obsLabel.textContent = `OBS Browser Source: ${location.origin}/obs?id=${encodeURIComponent(id)}`;
@@ -118,9 +123,9 @@
       metrics.className = 'video-metadata';
       metrics.textContent = 'Capture: unavailable · Encoded: unavailable · Received: awaiting video';
       controls.append(capability, cameraSelect, profileSelect, metrics, zoom, focusActions, manualFocus, unavailable, result);
-      card.append(header, status, video, obsLabel, controls);
+      card.append(header, status, video, quality, obsLabel, controls);
       feedList.append(card);
-      const feed = { card, status, target, video, socket: null, peer: null, capability, cameraSelect, profileSelect, metrics, zoomRange, zoomValue, autofocus, focusLock, focusRange, focusValue, result, cameraCapabilities: [], selectedCamera: null, pending: new Map(), unavailable };
+      const feed = { card, status, target, video, quality, statsTimer: null, previousStats: null, socket: null, peer: null, capability, cameraSelect, profileSelect, metrics, zoomRange, zoomValue, autofocus, focusLock, focusRange, focusValue, result, cameraCapabilities: [], selectedCamera: null, pending: new Map(), unavailable };
       feeds.set(id, feed);
       cameraSelect.addEventListener('change', () => sendCameraCommand(id, 'camera', cameraSelect.value));
       profileSelect.addEventListener('change', () => sendCameraCommand(id, 'profile', profileSelect.value));
@@ -178,6 +183,7 @@
         socket.send(JSON.stringify({ type: 'camera-capabilities-request' }));
       });
       socket.addEventListener('close', () => {
+        stopQualityPolling(feed);
         feed.status.textContent = 'Offline';
         feed.video.srcObject = null;
         feed.peer?.close();
@@ -275,6 +281,7 @@
         if (message.type === 'phone-state') {
           feed.status.textContent = message.state === 'connected' ? 'Connected · waiting for video' : 'Offline';
           if (message.state === 'offline') {
+            stopQualityPolling(feed);
             feed.video.srcObject = null;
             feed.peer?.close();
             feed.peer = null;
@@ -282,6 +289,7 @@
           return;
         }
         if (message.type === 'offer') {
+          stopQualityPolling(feed);
           feed.peer?.close();
           const peer = new RTCPeerConnection({ iceServers: [] });
           feed.peer = peer;
@@ -300,6 +308,7 @@
               if (feed.video.requestVideoFrameCallback) feed.video.requestVideoFrameCallback(reportReceived);
             };
             if (feed.video.requestVideoFrameCallback) feed.video.requestVideoFrameCallback(reportReceived);
+            startQualityPolling(feed);
           });
           peer.addEventListener('icecandidate', event => {
             if (event.candidate) socket.send(JSON.stringify({ type: 'ice', candidate: event.candidate, viewer: 'studio' }));
@@ -311,6 +320,46 @@
         }
         if (message.type === 'ice' && feed.peer) await feed.peer.addIceCandidate(message.candidate);
       });
+    }
+
+    function startQualityPolling(feed) {
+      stopQualityPolling(feed);
+      feed.previousStats = null;
+      feed.statsTimer = setInterval(() => updateQuality(feed), 1000);
+      updateQuality(feed);
+    }
+
+    function stopQualityPolling(feed) {
+      clearInterval(feed.statsTimer);
+      feed.statsTimer = null;
+      feed.previousStats = null;
+      feed.quality.innerHTML = '<span>Latency: Not established</span><span>Resolution: Waiting for video</span><span>Frame rate: Not reported</span><span>Bitrate: Not reported</span><span>Dropped frames: Not reported</span>';
+    }
+
+    async function updateQuality(feed) {
+      const peer = feed.peer;
+      if (!peer || typeof peer.getStats !== 'function') return;
+      try {
+        const reports = await peer.getStats();
+        const inbound = [...reports.values()].find(report => report.type === 'inbound-rtp' && (report.kind === 'video' || report.mediaType === 'video') && !report.isRemote);
+        const resolution = feed.video.videoWidth && feed.video.videoHeight ? `${feed.video.videoWidth} × ${feed.video.videoHeight}` : 'Waiting for video';
+        let frameRate = Number.isFinite(inbound?.framesPerSecond) ? `${Math.round(inbound.framesPerSecond)} fps` : 'Not reported';
+        let bitrate = 'Not reported';
+        if (inbound && Number.isFinite(inbound.bytesReceived)) {
+          const now = Number.isFinite(inbound.timestamp) ? inbound.timestamp : performance.now();
+          if (feed.previousStats?.timestamp && inbound.bytesReceived >= feed.previousStats.bytesReceived) {
+            const elapsed = now - feed.previousStats.timestamp;
+            if (elapsed > 0) bitrate = `${((inbound.bytesReceived - feed.previousStats.bytesReceived) * 8 / elapsed).toFixed(1)} kbps`;
+            if (frameRate === 'Not reported' && Number.isFinite(inbound.framesDecoded) && Number.isFinite(feed.previousStats.framesDecoded) && elapsed > 0)
+              frameRate = `${Math.round((inbound.framesDecoded - feed.previousStats.framesDecoded) * 1000 / elapsed)} fps`;
+          }
+          feed.previousStats = { timestamp: now, bytesReceived: inbound.bytesReceived, framesDecoded: inbound.framesDecoded };
+        }
+        const dropped = Number.isFinite(inbound?.framesDropped) ? String(inbound.framesDropped) : 'Not reported';
+        feed.quality.innerHTML = `<span>Latency: Not established</span><span>Resolution: ${resolution}</span><span>Frame rate: ${frameRate}</span><span>Bitrate: ${bitrate}</span><span>Dropped frames: ${dropped}</span>`;
+      } catch {
+        feed.quality.innerHTML = '<span>Latency: Not established</span><span>Resolution: Not reported</span><span>Frame rate: Not reported</span><span>Bitrate: Not reported</span><span>Dropped frames: Not reported</span>';
+      }
     }
 
     form.addEventListener('submit', event => {

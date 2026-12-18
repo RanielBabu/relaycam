@@ -31,7 +31,6 @@ import org.webrtc.SurfaceViewRenderer
 import org.webrtc.SurfaceTextureHelper
 import org.webrtc.VideoSource
 import org.webrtc.VideoTrack
-import org.webrtc.VideoSink
 import java.util.concurrent.ConcurrentHashMap
 
 class MainActivity : Activity() {

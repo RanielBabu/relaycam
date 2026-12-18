@@ -31,6 +31,7 @@ after(async () => {
 test('Studio keeps two independent feeds playing while the Target phone changes', async () => {
   const ids = [`multi-a-${Date.now()}`, `multi-b-${Date.now()}`];
   const colors = ['#ff0000', '#0000ff'];
+  const dimensions = [[160, 90], [320, 180]];
   const studio = await browser.newPage();
   const phones = [];
   const receivers = [];
@@ -42,12 +43,12 @@ test('Studio keeps two independent feeds playing while the Target phone changes'
       const phone = await browser.newPage();
       phones.push(phone);
       await phone.goto(base);
-      await phone.evaluate(async ({ id, color }) => {
+      await phone.evaluate(async ({ id, color, width, height }) => {
         const socket = new WebSocket(`${location.origin.replace('http', 'ws')}/?role=phone&id=${id}`);
         const peers = new Map();
         const canvas = document.createElement('canvas');
-        canvas.width = 160;
-        canvas.height = 90;
+        canvas.width = width;
+        canvas.height = height;
         const context = canvas.getContext('2d');
         let frame = 0;
         window.frameTimer = setInterval(() => {
@@ -77,7 +78,7 @@ test('Studio keeps two independent feeds playing while the Target phone changes'
           socket.onopen = resolve;
           socket.onerror = reject;
         });
-      }, { id, color: colors[ids.indexOf(id)] });
+      }, { id, color: colors[ids.indexOf(id)], width: dimensions[ids.indexOf(id)][0], height: dimensions[ids.indexOf(id)][1] });
       const obs = await browser.newPage();
       receivers.push(obs);
       await obs.goto(`${base}/obs?id=${id}`);
@@ -85,14 +86,24 @@ test('Studio keeps two independent feeds playing while the Target phone changes'
 
     await Promise.all(ids.map(id => studio.locator(`[data-phone-id="${id}"] video`).waitFor({ state: 'attached' })));
     const videos = [...ids.map(id => studio), ...receivers];
-    await Promise.all(videos.map((page, index) => page.waitForFunction(({ id, studioPage }) => {
+    await Promise.all(videos.map((page, index) => page.waitForFunction(({ id, studioPage, width, height }) => {
       const video = document.querySelector(studioPage ? `[data-phone-id="${id}"] video` : 'video');
-      return video.videoWidth === 160 && video.videoHeight === 90 && video.currentTime > 0.5;
-    }, { id: ids[index % 2], studioPage: index < 2 }, { timeout: 15000 })));
+      return video.videoWidth === width && video.videoHeight === height && video.currentTime > 0.5;
+    }, { id: ids[index % 2], studioPage: index < 2, ...Object.fromEntries(['width', 'height'].map((key, axis) => [key, dimensions[index % 2][axis]])) }, { timeout: 15000 })));
     const before = await Promise.all(ids.map(id => studio.locator(`[data-phone-id="${id}"] video`).evaluate(video => video.currentTime)));
     await studio.locator(`[data-phone-id="${ids[1]}"] button[aria-label^="Make Target"]`).click();
     assert.equal(await studio.locator('[aria-pressed="true"]').getAttribute('data-phone-id'), ids[1]);
     await Promise.all(ids.map((id, index) => studio.waitForFunction(({ id, start }) => document.querySelector(`[data-phone-id="${id}"] video`).currentTime > start + 0.5, { id, start: before[index] }, { timeout: 10000 })));
+    await studio.waitForFunction(ids => ids.every(id => {
+      const quality = document.querySelector(`[data-phone-id="${id}"] .feed-quality`)?.textContent ?? '';
+      return /Bitrate: [1-9]/.test(quality) && /Frame rate: [1-9]/.test(quality);
+    }), ids, { timeout: 10000 });
+    for (const [index, id] of ids.entries()) {
+      const quality = await studio.locator(`[data-phone-id="${id}"] .feed-quality`).textContent();
+      assert.match(quality, new RegExp(`Resolution: ${dimensions[index][0]} × ${dimensions[index][1]}`));
+      assert.match(quality, /Latency: Not established/);
+      assert.match(quality, /Dropped frames: (\d+|Not reported)/);
+    }
     const pixelSamples = await Promise.all(videos.map((page, index) => page.locator(index < 2 ? `[data-phone-id="${ids[index]}"] video` : 'video').evaluate(video => {
       const canvas = document.createElement('canvas');
       canvas.width = canvas.height = 1;
@@ -282,6 +293,18 @@ test('synthetic browser video reaches Studio and OBS over WebRTC', async () => {
     }
     const dimensions = await Promise.all([studio, obs].map(page => page.locator('video').evaluate(video => [video.videoWidth, video.videoHeight])));
     assert.deepEqual(dimensions, [[160, 90], [160, 90]]);
+    const quality = studio.locator(`[data-phone-id="${id}"] .feed-quality`);
+    await quality.waitFor({ state: 'visible' });
+    await studio.waitForFunction(id => {
+      const text = document.querySelector(`[data-phone-id="${id}"] .feed-quality`)?.textContent ?? '';
+      return /Bitrate: [1-9]/.test(text) && /Frame rate: [1-9]/.test(text);
+    }, id, { timeout: 10000 });
+    const qualityText = await quality.textContent();
+    assert.match(qualityText, /Latency: Not established/);
+    assert.match(qualityText, /Resolution: 160 × 90/);
+    assert.match(qualityText, /Frame rate: \d+ fps/);
+    assert.match(qualityText, /Bitrate: \d+(\.\d+)? kbps/);
+    assert.match(qualityText, /Dropped frames: \d+/);
   } finally {
     await phone.evaluate(() => { clearInterval(window.frameTimer); window.testMedia?.track.stop(); window.testMedia?.socket.close(); for (const peer of window.testMedia?.peers.values() ?? []) peer.close(); }).catch(() => {});
     await Promise.all([studio.close(), obs.close(), phone.close()]);

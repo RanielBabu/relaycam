@@ -77,6 +77,49 @@ class NativeCameraCapturer(private val context: Context) : VideoCapturer {
         openCamera(initialCamera)
     }
 
+    override fun changeCaptureFormat(width: Int, height: Int, framerate: Int) {
+        val characteristics = cameraId?.let { cameraManager.getCameraCharacteristics(it) } ?: return
+        val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        if (map?.getOutputSizes(SurfaceTexture::class.java)?.none { it.width == width && it.height == height } == true) return
+        this.width = width; this.height = height; this.fps = framerate
+        textureHelper?.setTextureSize(width, height)
+        handler?.post {
+            val activeCamera = camera ?: return@post
+            session?.close(); session = null
+            createPreviewSession(activeCamera, null)
+        }
+    }
+
+    fun applyProfile(id: String, callback: (Result) -> Unit) {
+        val selectedId = cameraId ?: return callback(Result("failed", reason = "Camera is not running"))
+        val characteristics = cameraManager.getCameraCharacteristics(selectedId)
+        val profile = supportedProfiles(selectedId).firstOrNull { it.optString("id") == id }
+            ?: return callback(Result("failed", reason = "Profile is not supported by this camera"))
+        val targetWidth = profile.getInt("width"); val targetHeight = profile.getInt("height"); val targetFps = profile.getInt("fps")
+        val activeCamera = camera ?: return callback(Result("failed", reason = "Camera is not running"))
+        width = targetWidth; height = targetHeight; fps = targetFps
+        textureHelper?.setTextureSize(targetWidth, targetHeight)
+        val currentHandler = handler ?: return callback(Result("failed", reason = "Camera is not running"))
+        currentHandler.post {
+            session?.close(); session = null
+            createPreviewSession(activeCamera) { callback(Result("applied", id, true)) }
+        }
+    }
+
+    private fun supportedProfiles(id: String): List<JSONObject> {
+        val c = cameraManager.getCameraCharacteristics(id)
+        val sizes = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)?.getOutputSizes(SurfaceTexture::class.java) ?: return emptyList()
+        val rates = (c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: emptyArray()).flatMap { listOf(it.lower, it.upper) }.distinct()
+        return sizes.filter { it.width <= 1920 && it.height <= 1080 }.flatMap { size -> rates.map { fps ->
+            JSONObject().put("id", "${size.width}x${size.height}@$fps").put("width", size.width).put("height", size.height).put("fps", fps)
+        } }.distinctBy { it.getString("id") }
+    }
+
+    fun videoMetadata(): JSONObject {
+        val profile = JSONObject().put("width", width).put("height", height).put("fps", fps)
+        return JSONObject().put("capture", profile)
+    }
+
     private fun openCamera(id: String, onReady: (() -> Unit)? = null) {
         val currentHandler = handler ?: return
         if (context.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
@@ -191,6 +234,7 @@ class NativeCameraCapturer(private val context: Context) : VideoCapturer {
             val zoomRange = c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
             val maxZoom = zoomRange?.upper ?: (c.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f)
             val afModes = c.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: intArrayOf()
+            val profiles = JSONArray().apply { supportedProfiles(id).forEach { put(it) } }
             cameras.put(JSONObject()
                 .put("id", id)
                 .put("facing", if (c.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT) "front" else "back")
@@ -202,7 +246,9 @@ class NativeCameraCapturer(private val context: Context) : VideoCapturer {
                 .put("focusLock", CaptureRequest.CONTROL_AF_MODE_AUTO in afModes)
                 .put("manualFocus", minFocus > 0f)
                 .put("minFocusDistanceDiopters", minFocus)
-                .put("tapToFocus", (c.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0) > 0))
+                .put("tapToFocus", (c.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0) > 0)
+                .put("profiles", profiles)
+                .put("activeProfile", "${width}x${height}@$fps"))
         }
         return JSONObject().put("cameras", cameras).put("selectedCamera", cameraId)
     }

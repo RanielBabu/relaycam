@@ -178,6 +178,46 @@ test('camera controls report capabilities and send commands only to the Target p
   }
 });
 
+test('Studio exposes only advertised stream profiles and reports profile command outcomes', async () => {
+  const id = `profiles-${Date.now()}`;
+  const studio = await browser.newPage();
+  const phone = new WebSocket(`${base.replace('http', 'ws')}/?role=phone&id=${id}`);
+  const received = [];
+  phone.on('message', raw => {
+    const message = JSON.parse(raw.toString());
+    received.push(message);
+    if (message.type === 'camera-capabilities-request') phone.send(JSON.stringify({
+      type: 'camera-capabilities', selectedCamera: 'back-0', cameras: [{
+        id: 'back-0', facing: 'back', focalLengthsMm: [4.2], physicalLenses: [], physicalLensSelectionAvailable: false,
+        autofocus: true, focusLock: true, manualFocus: true, minFocusDistanceDiopters: 8, tapToFocus: true,
+        zoom: { available: true, min: 1, max: 4, type: 'sensor' },
+        profiles: [{ id: '1280x720@30', width: 1280, height: 720, fps: 30 }, { id: '640x480@24', width: 640, height: 480, fps: 24 }],
+        activeProfile: '1280x720@30'
+      }]
+    }));
+    if (message.type === 'camera-command' && message.control === 'profile') phone.send(JSON.stringify({
+      type: 'camera-result', commandId: message.commandId, control: 'profile', status: 'applied', applied: '640x480@24', confirmed: true
+    }));
+  });
+  await once(phone, 'open');
+  try {
+    await studio.goto(base);
+    await studio.locator('#phoneId').fill(id);
+    await studio.locator('#addFeed').click();
+    await studio.waitForFunction(id => document.querySelector(`[data-phone-id="${id}"] .profile-select`)?.options.length === 2, id);
+    const card = studio.locator(`[data-phone-id="${id}"]`);
+    assert.equal(await card.locator('.profile-select').isEnabled(), true);
+    await card.locator('.profile-select').selectOption('640x480@24');
+    await new Promise(resolve => setTimeout(resolve, 250));
+    assert.equal(received.some(message => message.type === 'camera-command' && message.control === 'profile' && message.value === '640x480@24'), true);
+    await studio.waitForFunction(() => document.querySelector('.camera-result').textContent.length > 0 && !document.querySelector('.camera-result').textContent.startsWith('Applying'), null, { timeout: 3000 });
+    assert.match(await card.locator('.camera-result').textContent(), /profile.*applied/);
+  } finally {
+    await studio.close();
+    phone.close();
+  }
+});
+
 test('synthetic browser video reaches Studio and OBS over WebRTC', async () => {
   const id = `media-${Date.now()}`;
   const studio = await browser.newPage();

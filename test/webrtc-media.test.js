@@ -259,7 +259,7 @@ test('Target exposure and white-balance commands leave both live synthetic feeds
     await firstFeed.locator('input[type=range]').nth(4).evaluate(input => { input.value = '5000'; input.dispatchEvent(new Event('change', { bubbles: true })); });
     await phones[0].waitForFunction(() => window.commands?.length === 2, null, { timeout: 5000 });
     await studio.waitForFunction(id => /unconfirmed/.test(document.querySelector(`[data-phone-id="${id}"] .camera-result`).textContent), ids[0]);
-    await secondFeed.locator('button[aria-pressed="false"]').click();
+    await secondFeed.locator('button[aria-label^="Make Target phone"]').click();
     await secondFeed.locator('button').filter({ hasText: 'Auto exposure' }).click();
     await phones[1].waitForFunction(() => window.commands?.length === 1, null, { timeout: 5000 });
     await studio.waitForFunction(id => /failed: exposure mode could not be changed/.test(document.querySelector(`[data-phone-id="${id}"] .camera-result`).textContent), ids[1]);

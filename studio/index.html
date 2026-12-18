@@ -17,6 +17,12 @@
       <label for="phoneId">Phone ID <input id="phoneId" name="phoneId" value="phone-1" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="done" required></label>
       <button id="addFeed" type="submit">Add phone feed</button>
     </form>
+    <form class="add-feed" id="obsSettingsForm" aria-label="OBS WebSocket settings">
+      <label for="obsAddress">OBS WebSocket address <input id="obsAddress" placeholder="ws://192.168.1.20:4455" autocomplete="url"></label>
+      <label for="obsPassword">OBS WebSocket password <input id="obsPassword" type="password" autocomplete="current-password"></label>
+      <button id="saveObsSettings" type="submit">Save OBS settings</button>
+      <span id="obsSettingsStatus" role="status" class="muted">OBS tally connection is not configured</span>
+    </form>
     <p id="empty" class="empty">Add a phone ID to connect its feed.</p>
     <section class="feeds" id="feeds" aria-label="Phone feeds"></section>
   </main>
@@ -24,9 +30,22 @@
     const $ = selector => document.querySelector(selector);
     const feeds = new Map();
     const form = $('#addPhoneForm');
+    const obsSettingsForm = $('#obsSettingsForm');
+    const obsAddress = $('#obsAddress');
+    const obsPassword = $('#obsPassword');
+    const obsSettingsStatus = $('#obsSettingsStatus');
     const idInput = $('#phoneId');
     const feedList = $('#feeds');
     let targetPhoneId = null;
+    obsAddress.value = localStorage.getItem('relaycam.obs.address') ?? '';
+    obsPassword.value = localStorage.getItem('relaycam.obs.password') ?? '';
+    if (obsAddress.value) obsSettingsStatus.textContent = 'OBS WebSocket settings saved';
+    obsSettingsForm.addEventListener('submit', event => {
+      event.preventDefault();
+      localStorage.setItem('relaycam.obs.address', obsAddress.value.trim());
+      localStorage.setItem('relaycam.obs.password', obsPassword.value);
+      obsSettingsStatus.textContent = 'OBS WebSocket settings saved';
+    });
 
     function setTarget(id) {
       targetPhoneId = id;
@@ -70,6 +89,25 @@
       const obsLabel = document.createElement('p');
       obsLabel.className = 'obs-url';
       obsLabel.textContent = `OBS Browser Source: ${location.origin}/obs?id=${encodeURIComponent(id)}`;
+      const source = document.createElement('label');
+      source.textContent = 'OBS source name';
+      const sourceInput = document.createElement('input');
+      sourceInput.setAttribute('aria-label', `OBS source for ${id}`);
+      sourceInput.value = localStorage.getItem(`relaycam.obs.source.${id}`) ?? `RelayCam ${id}`;
+      sourceInput.addEventListener('change', () => localStorage.setItem(`relaycam.obs.source.${id}`, sourceInput.value.trim()));
+      source.append(sourceInput);
+      const provision = document.createElement('button');
+      provision.type = 'button';
+      provision.textContent = 'Send OBS settings to phone';
+      provision.setAttribute('aria-label', `Send OBS settings to phone ${id}`);
+      provision.addEventListener('click', () => {
+        if (!obsAddress.value.trim() || !sourceInput.value.trim() || feed.socket?.readyState !== WebSocket.OPEN) return;
+        localStorage.setItem('relaycam.obs.address', obsAddress.value.trim());
+        localStorage.setItem('relaycam.obs.password', obsPassword.value);
+        localStorage.setItem(`relaycam.obs.source.${id}`, sourceInput.value.trim());
+        feed.socket.send(JSON.stringify({ type: 'obs-config', address: obsAddress.value.trim(), password: obsPassword.value, sourceName: sourceInput.value.trim() }));
+        obsSettingsStatus.textContent = `OBS settings sent to ${id}`;
+      });
       const controls = document.createElement('section');
       controls.className = 'camera-controls';
       controls.setAttribute('aria-label', `Camera controls for ${id}`);
@@ -143,7 +181,7 @@
       metrics.className = 'video-metadata';
       metrics.textContent = 'Capture: unavailable · Encoded: unavailable · Received: awaiting video';
       controls.append(capability, cameraSelect, profileSelect, metrics, zoom, focusActions, manualFocus, exposureActions, isoLabel, shutterLabel, whiteBalanceActions, temperatureLabel, unavailable, result);
-      card.append(header, status, video, quality, obsLabel, controls);
+      card.append(header, status, video, quality, obsLabel, source, provision, controls);
       feedList.append(card);
       const feed = { card, status, target, video, quality, statsTimer: null, previousStats: null, socket: null, peer: null, capability, cameraSelect, profileSelect, metrics, zoomRange, zoomValue, autofocus, focusLock, focusRange, focusValue, autoExposure, exposureState, isoRange, isoValue, shutterRange, shutterValue, autoWhiteBalance, whiteBalanceState, temperatureRange, temperatureValue, result, cameraCapabilities: [], selectedCamera: null, pending: new Map(), unavailable };
       feeds.set(id, feed);

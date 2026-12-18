@@ -128,3 +128,16 @@ test('Studio and OBS receive the phone offer/answer and offline state for their 
     studio.close(); obs.close();
   }
 });
+
+test('OBS connection details and source mapping are sent only to the mapped phone', async () => {
+  const id = `obs-config-${Date.now()}`;
+  const studio = await connect('studio', id);
+  const phone = await connect('phone', id);
+  const otherPhone = await connect('phone', `${id}-other`);
+  try {
+    const config = next(phone, 'obs-config');
+    studio.send(JSON.stringify({ type: 'obs-config', address: 'ws://192.168.1.9:4455', password: 'secret', sourceName: 'RelayCam Main' }));
+    assert.deepEqual(await config, { type: 'obs-config', address: 'ws://192.168.1.9:4455', password: 'secret', sourceName: 'RelayCam Main', id });
+    assert.equal(queues.get(otherPhone).some(message => message.type === 'obs-config'), false);
+  } finally { studio.close(); phone.close(); otherPhone.close(); }
+});

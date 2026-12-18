@@ -42,7 +42,13 @@ sockets.on('connection', (socket, req) => {
   socket.on('message', (raw) => {
     let message;
     try { message = JSON.parse(raw.toString()); } catch { return; }
-    if (!['offer', 'answer', 'ice', 'stop', 'video-received', 'camera-capabilities', 'camera-capabilities-request', 'camera-command', 'camera-result', 'video-metadata', 'video-metadata-request'].includes(message.type)) return;
+    if (!['offer', 'answer', 'ice', 'stop', 'video-received', 'camera-capabilities', 'camera-capabilities-request', 'camera-command', 'camera-result', 'obs-config', 'video-metadata', 'video-metadata-request'].includes(message.type)) return;
+    if (message.type === 'obs-config') {
+      if (role === 'studio' && peers.has(key('phone', id)) && typeof message.address === 'string' && typeof message.password === 'string' && typeof message.sourceName === 'string') {
+        relay('phone', id, { type: 'obs-config', id, address: message.address, password: message.password, sourceName: message.sourceName });
+      }
+      return;
+    }
     if (message.type === 'video-metadata-request') {
       if (role === 'studio' && peers.has(key('phone', id))) relay('phone', id, { ...message, id });
       return;
